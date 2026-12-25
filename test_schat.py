@@ -762,6 +762,7 @@ class SchatTests(unittest.TestCase):
         hook.write_text(hook.read_text().replace(str(HERE), "/gone"))
         self.assertEqual(0, self.commit_as(None, folder).returncode)  # also without the board
         self.assertNotEqual(0, self.commit_as("id-ann", folder).returncode)
+        self.assertEqual(0, self.run_as("id-ann", "card", "add", folder).returncode)  # puts the hook right again
         copy = os.path.join(self.folder.name, "copy", "Repo")
         shutil.copytree(folder, copy)
         self.assertEqual(0, self.commit_as("id-bob", copy).returncode)
