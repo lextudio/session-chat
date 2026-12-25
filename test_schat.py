@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+os.environ["SCHAT_LIMITS"] = "4,2"  # what these tests count on; the tool itself may allow more
 sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("schat", str(HERE / "schat"))
 schat = importlib.util.module_from_spec(importlib.util.spec_from_loader("schat", loader))
@@ -1245,7 +1246,7 @@ class SchatTests(unittest.TestCase):
         self.name("ann", "bob", "eve")
         folder = self.checkout()
 
-        def together(*wanted):
+        def together(*wanted, gone=()):
             """Starts the builds while eve changes the code, lets them go, and returns what each said."""
             self.assertEqual(0, self.run_as("id-eve", "editing", "all", cwd=folder).returncode)
             programs = [subprocess.Popen([str(HERE / "schat"), "build", *projects], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-" + who), cwd=folder,
@@ -1259,6 +1260,8 @@ class SchatTests(unittest.TestCase):
             finally:
                 chat.close()
             self.assertFalse(os.path.exists(os.path.join(folder, "built.txt")))
+            for project in gone:
+                os.unlink(os.path.join(folder, project))
             self.run_as("id-eve", "editing", "--done", cwd=folder)
             said = [(*program.communicate(timeout=30), program.returncode) for program in programs]
             built = Path(folder, "built.txt")
@@ -1279,6 +1282,10 @@ class SchatTests(unittest.TestCase):
             Path(folder, "broken").write_text(more)
             said, _ = together(("ann", "A.csproj"), ("bob", "B.csproj"))
             self.assertEqual([1, 1], [code for _, _, code in said], said)
+        os.unlink(os.path.join(folder, "broken"))
+        said, _ = together(("ann", "C.csproj"), ("bob", "B.csproj"), gone=["c/C.csproj"])
+        self.assertEqual([1, 0], [code for _, _, code in said], said)
+        self.assertIn("c/C.csproj: FAILED, the project is not there any more", said[0][0])
         self.assertEqual(1, built.count("== yes"), built)
 
     def test_a_mark_for_files_lets_other_builds_go_on(self):

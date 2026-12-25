@@ -41,8 +41,9 @@ POINTS = {"build": 2, "journey": 1, "emulator": 2, "simulator": 0}
 # small ones do. Without a known time it counts as in POINTS
 SIZES = {"build": ((60, 1), (180, 2), (float("inf"), 3)), "journey": ((180, 1), (float("inf"), 2))}
 SMALL = 60  # seconds: what needs no longer may run beside two others, and pass one that waits for more room than there is
-CAPACITY = 4  # points in use at a time
-TESTERS = 2  # sessions that build or run a journey at a time, and one more for something small; one that only holds a device keeps nobody out
+# Points in use at a time, and sessions that build or run a journey at a time, with one more for something small; one that only holds a device
+# keeps nobody out. With 4 and 2, 720 minutes of waiting stood against 280 of work in three hours, on a machine half idle
+CAPACITY, TESTERS = map(int, os.environ.get("SCHAT_LIMITS", "5,3").split(","))
 BUSY_LOAD, LOW_MEMORY = 2.0, 20  # nothing starts beside others above this load per processor, or below this percentage of free memory
 BUSY_FOR_MORE = 1.2  # and nothing that takes more than one point above this load
 PATIENCE = 600  # seconds after which a program starts on a busy machine all the same, and comes before those of a higher priority
@@ -607,6 +608,9 @@ class Chat:
 
     def end_build(self, person, other, project, code, log):
         self.db.execute("UPDATE builds SET code=?,log=? WHERE builder=? AND person=? AND project=? AND code IS NULL", (code, log, person, other, project))
+
+    def end_gone(self, person, projects):
+        self.db.executemany("UPDATE builds SET code=1,log='' WHERE builder=? AND project=? AND code IS NULL", [(person, p) for p in projects])
 
     def forget_builds(self, person):
         """At the end of a program: its own requests go, and what it had begun for others waits again."""
@@ -1301,6 +1305,14 @@ def build(chat, person, name, folder, projects, poll=1.0, about=None):
                     began, taken = time.time(), chat.take_builds(me, folder)
                     wanted = list(dict.fromkeys(p for them in taken.values() for p in them))
                     print("schat: build-%d%s" % (slot, ", with what %d others wait for: %s" % (len(taken) - 1, " ".join(map(os.path.basename, wanted))) if len(taken) > 1 else ""), file=sys.stderr, flush=True)
+                    gone = {p for p in wanted if not (Path(folder) / p).is_file()}  # somebody removed or moved it since it was asked for
+                    if gone:
+                        chat.end_gone(me, gone)
+                        taken = {other: [p for p in theirs if p not in gone] for other, theirs in taken.items()}
+                        wanted = [p for p in wanted if p not in gone]
+                        if not wanted:
+                            chat.free_slot(me)
+                            continue
                     code, log, failed = build_together(chat, me, person, folder, wanted)
                     if not failed <= known.closure(wanted):
                         failed = set()  # it cannot be told whom these errors concern: all
@@ -1324,8 +1336,8 @@ def build(chat, person, name, folder, projects, poll=1.0, about=None):
         chat.forget_builds(me)
         chat.free_slot(me)
     for project, _, code, log in rows:
-        print("%s: %s, %s" % (project, "FAILED" if code else "built", log))
-    for log in {log for _, _, code, log in rows if code}:
+        print("%s: %s" % (project, "FAILED, %s" % log if code and log else "FAILED, the project is not there any more" if code else "built, %s" % log))
+    for log in {log for _, _, code, log in rows if code and log}:
         lines, uses = Path(log).read_text(encoding="utf-8", errors="replace").splitlines(), known.closure(r[0] for r in rows if r[2])
         errors = [line for line in lines if re.search(r"\berror\b", line, re.I) and (not known.blamed([line]) or known.blamed([line]) & uses)]
         print("\n".join(list(dict.fromkeys(line.strip()[:400] for line in errors))[:20] or lines[-20:]))

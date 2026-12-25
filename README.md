@@ -213,7 +213,7 @@ need none at all when they run in a copy:
 |---|---|---|
 | Backlog | it is open, waits for approval, is set aside, or is one of its session's next tasks | none |
 | Work | it is the first of its session's tasks | 1 per session |
-| Test | its session builds, runs a journey, or holds an emulator or a simulator | 2 sessions |
+| Test | its session builds, runs a journey, or holds an emulator or a simulator | 3 sessions |
 | Review | its session holds a repository's card, or it is handed over | 1 per repository |
 | Push | it is reviewed and committed, and waits for the push | none |
 
@@ -248,11 +248,11 @@ schat lock emulator-5580 -m 60 -w 1800 "task 224"      # a lock with emulator or
 
 There is room when all of this is true:
 
-1. Together they take no more than 4 points. A build takes 1 point when it needs up to a minute, 2 up to three minutes and 3 above that; a
+1. Together they take no more than 5 points. A build takes 1 point when it needs up to a minute, 2 up to three minutes and 3 above that; a
    journey 1 up to three minutes and 2 above. So small builds run side by side, and of the large ones one at a time. The time is that of the last runs,
    or what `--about` says: say it for a new program, else a build counts 2 and a journey 1. An Android emulator takes 2 (9 GB of memory), an iOS
    simulator none (1 GB; it disturbs no window of macOS). A virtual machine or container is a large program: give it `--about` 4 or more.
-2. At most two sessions build or run journeys, and a third one something that needs up to a minute; one that only holds a device does not count.
+2. At most three sessions build or run journeys, and a fourth one something that needs up to a minute; one that only holds a device does not count.
    Something that small also passes a program that waits for more room or a calmer machine, until that one has waited for 10 minutes. One emulator or
    simulator is in use at a time. No journey runs beside an Android emulator: its window takes the focus, and it slows the tests down.
 3. In one Git checkout (the one around the folder where `schat run` starts) a build runs alone: other builds and journeys use the files that it
