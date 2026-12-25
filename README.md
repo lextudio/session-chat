@@ -45,7 +45,7 @@ schat task add --on windows "..."      # a check only a session there can do; it
 `run` asks the board for a place in the line of its own machine, starts the program there, and gives the place back when it ends. Nothing of it starts
 or takes room here, and nothing here takes a place there. Times are measured for each machine. The order is that of this machine: put first by the host,
 favoured, waited long, priority, first come. A number of jobs counts, not points, and `schat focus`, the load and the memory do not. No build
-runs beside a journey there, and in one checkout only one build. Ctrl+C ends the program too, at the latest after 10 seconds. Without a name, `line` and `locks` typed there show that machine first.
+runs beside a journey there, and in one checkout only one build. Ctrl+C ends the program too, at the latest after 10 seconds, a second one at once. Without a name, `line` and `locks` typed there show that machine first.
 
 - **The connection may break.** It holds the place while the client says every 10 seconds that it is alive. When it breaks, the program goes on and
   the client connects again. After 2 minutes away the place is given to others; the program still counts as running when it is back.

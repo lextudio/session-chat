@@ -8,6 +8,11 @@ import { constants, setPriority } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+let unread = false; // the reader of the output has gone, as 'head' does after its lines
+process.stdout.on('error', () => { });
+const show = part => process.stdout.write(part, error => { if (error) unread = true; });
+process.stderr.on('error', () => { });
+
 const MARK = 0x1e; // begins a line that is for this program: the board asks whether its messages arrived
 const PAUSE = 10; // seconds between two attempts to reach the board again, and between two signs of life of a program that runs
 
@@ -34,12 +39,15 @@ function ask(command, request) {
     there.stdout.on('data', part => {
       rest = Buffer.concat([rest, part]);
       for (let end; (end = rest.indexOf(10)) >= 0; rest = rest.subarray(end + 1)) {
-        if (rest[0] === MARK) there.stdin.write('yes\n');
-        else process.stdout.write(rest.subarray(0, end + 1));
+        if (rest[0] === MARK) process.stdout.write('', error => { // called after what was written before it
+          if (error || unread) process.exit(1); // nobody reads the messages any more: they stay unread
+          there.stdin.write('yes\n');
+        });
+        else show(rest.subarray(0, end + 1));
       }
     });
     there.on('close', code => {
-      process.stdout.write(rest);
+      show(rest);
       done(code ?? 255);
     });
     there.stdin.write(request); // and stays open: its end would tell the board that this session is gone
@@ -101,7 +109,7 @@ async function run(command, person, args) {
   if (process.env.SCHAT_SLOT === person) return end(start({})); // a part of a program that has its place
 
   const job = Date.now() * 1000 + Math.floor(Math.random() * 1000), wait = settings.pause ?? PAUSE;
-  let child, began, result, there, left = false, over = false, told = false;
+  let child, began, result, there, left = false, over = false, told = false, wake = () => { };
   const say = text => { if (there?.stdin.writable) there.stdin.write(text + '\n'); };
   const report = () => say(result ? `done ${result.code} ${result.seconds}` : left ? 'leave' : 'alive');
   let asked = false;
@@ -113,7 +121,7 @@ async function run(command, person, args) {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
       if (!child) { left = true; report(); setTimeout(() => process.exit(130), 2000); return; }
-      if (result) return;
+      if (result) { setTimeout(() => process.exit(result.code), 2000); return; } // only the board does not know it yet
       // Ctrl+C reaches the program too, from the terminal, and it may end in its own way; when it does not, or for a second Ctrl+C, it is ended
       if (signal === 'SIGINT' && !asked) setTimeout(() => { if (!result) stop('SIGTERM'); }, wait * 1000).unref();
       else stop(signal === 'SIGINT' ? 'SIGTERM' : signal);
@@ -126,12 +134,16 @@ async function run(command, person, args) {
     note(`${kind}-${place}${port ? `, port ${port}` : ''}`);
     began = Date.now();
     child = start({ ...(kind === 'build' && { MSBUILDDISABLENODEREUSE: process.env.MSBUILDDISABLENODEREUSE ?? '1' }), ...(port && { DEVFLOW_AGENT_PORT: String(port) }) });
-    ended = end(child).then(code => { result = { code, seconds: seconds(began) }; report(); });
+    ended = end(child).then(code => { result = { code, seconds: seconds(began) }; report(); wake(); });
   }
   let ended, starting = false;
-  /** One connection; returns its exit code. */
+  /**
+   * One connection; returns its exit code. Ctrl+C in the terminal must not reach ssh, which has to tell the board how the program ended: it gets
+   * a session of its own, and on Windows a console of its own, which 'windowsHide' gives only to a program that inherits no stream.
+   */
   const connection = () => new Promise(done => {
-    there = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
+    there = spawn(command[0], command.slice(1), { stdio: 'pipe', windowsHide: true, detached: process.platform !== 'win32' });
+    there.stderr.on('data', part => process.stderr.write(part));
     let rest = '';
     there.on('error', () => done(255));
     there.stdin.on('error', () => { });
@@ -166,9 +178,9 @@ async function run(command, person, args) {
       break;
     }
     if (result && seconds(lost ??= Date.now()) > 60) break; // it has ended; the board frees its place by itself
-    if (!told) note(`no connection to the board, ${starting ? 'the program goes on; ' : ''}tries again every ${wait} seconds`);
+    if (!told) note(`no connection to the board, ${result ? 'the program has ended; ' : starting ? 'the program goes on; ' : ''}tries again every ${wait} seconds`);
     told = true;
-    await pause(wait);
+    await Promise.race([pause(wait), new Promise(ready => { wake = ready; })]); // the end of the program is told at once
   }
   clearInterval(beat);
   if (left) return 130;

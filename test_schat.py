@@ -393,6 +393,16 @@ class SchatTests(unittest.TestCase):
         self.assertEqual("No new messages.\n", client("read").stdout)
         self.assertEqual(3, client("wait", "-t", "0").returncode)
         self.assertEqual(2, client("lock", "x").returncode)
+        # nobody reads the output any more, as with '| head': no error, and messages stay unread
+        self.run_as("id-ann", "send", "-u", "@win-dev again")
+        for arguments in (["line"], ["read"]):
+            reader, writer = os.pipe()
+            os.close(reader)
+            answer = subprocess.run(["node", str(HERE / "schat-remote.mjs"), *arguments], stdout=writer, stderr=subprocess.PIPE, text=True, timeout=60,
+                                    env=dict(self.env, SCHAT_REMOTE=settings, CLAUDE_CODE_HOST_SESSION_ID="s1"))
+            os.close(writer)
+            self.assertEqual("", answer.stderr)
+        self.assertIn("ann: @win-dev again", client("read").stdout)
 
     def holding(self, person, job, kind="build", program=None, **more):
         """A gate that keeps a place for a program on another machine, and a function that returns the next line it says."""
@@ -559,6 +569,25 @@ class SchatTests(unittest.TestCase):
         stubborn.send_signal(2)
         self.assertEqual(128 + 15, stubborn.wait(15))
         self.assertEqual([], chat.running("win"))
+        # Ctrl+C goes to all programs of the terminal, but not to the connection; the second one ends the program at once
+        with open(settings, "w") as file:
+            json.dump({"pause": 20, "ssh": [str(HERE / "schat"), "gate", "win"]}, file)
+        stubborn = subprocess.Popen(["node", str(HERE / "schat-remote.mjs"), "run", "build", "--", "/bin/sh", "-c", "trap '' INT; echo runs; exec sleep 30"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        self.assertEqual("runs\n", stubborn.stdout.readline())
+        os.killpg(stubborn.pid, 2)
+        time.sleep(1)
+        self.assertIsNone(stubborn.poll())
+        os.killpg(stubborn.pid, 2)
+        _, errors = stubborn.communicate(timeout=8)
+        self.assertEqual((128 + 15, []), (stubborn.returncode, chat.running("win")))
+        self.assertNotIn("no connection", errors)
+        # the program ends while there is no connection: the board hears of it at once, not after the pause
+        with open(settings, "w") as file:
+            json.dump({"pause": 20, "ssh": ["/bin/sh", "-c", 'echo $$ > "$0"; exec "$1" gate win', breaks, str(HERE / "schat")]}, file)
+        began = time.monotonic()
+        self.assertEqual(6, client("build", "--", "/bin/sh", "-c", 'kill $(cat "$0"); sleep 2; exit 6', breaks).returncode)
+        self.assertLess(time.monotonic() - began, 12)
         self.assertEqual(127, client("build", "--", "/no/such/program").returncode)
 
     def test_names(self):
