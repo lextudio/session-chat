@@ -1216,6 +1216,101 @@ class SchatTests(unittest.TestCase):
         finally:
             chat.close()
 
+    def checkout(self):
+        """Core; A uses Core; B uses Core through a file it imports; C stands alone and compiles a file of A. 'dotnet build' only writes down what it gets."""
+        folder = os.path.realpath(os.path.join(self.folder.name, "code"))
+        files = {"core/Core.csproj": "<Project/>", "a/A.csproj": '<Project><ProjectReference Include="..\\core\\Core.csproj" /></Project>',
+                 "b/B.csproj": '<Project><Import Project="$(MSBuildThisFileDirectory)..\\b.props" /><!-- not A.csproj --></Project>', "b.props": '<Project><X Include="$(Root)core/Core.csproj" /></Project>',
+                 "c/C.csproj": '<Project><Compile Include="../a/Shared.cs" /></Project>', "a/Shared.cs": "", "a/Own.cs": "", "Directory.Build.props": "<Project/>",
+                 "build.sh": 'echo "== $RULE" >> built.txt; case "$1" in *.slnx) cat "$1" >> built.txt;; *) echo "$1" >> built.txt;; esac\n[ ! -f broken ] || { echo "x.cs(1,2): error CS1: bad [$PWD/a/A.csproj]"; cat broken; exit 1; }\n'}
+        for file, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(folder, file)), exist_ok=True)
+            Path(folder, file).write_text(text)
+        subprocess.run("git init -q . && git add .", shell=True, cwd=folder, check=True)
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        Path(self.path).with_name("builds.json").write_text(json.dumps({folder: {"build": ["sh", "build.sh", "{project}"], "environment": {"RULE": "yes"}}}))
+        return folder
+
+    def test_the_projects_a_build_uses(self):
+        projects = schat.Projects(self.checkout())
+        self.assertEqual({"a/A.csproj", "core/Core.csproj"}, projects.closure([projects.find("A.csproj")]))
+        self.assertEqual({"b/B.csproj", "core/Core.csproj"}, projects.closure([projects.find("b")]))
+        self.assertEqual({"a/A.csproj"}, projects.with_files(["a/Own.cs"]))
+        self.assertEqual({"a/A.csproj", "c/C.csproj"}, projects.with_files(["a/Shared.cs"]))
+        self.assertIsNone(projects.with_files(["a/Own.cs", "Directory.Build.props"]))
+        self.assertRaises(schat.ChatError, projects.find, "D.csproj")
+        self.assertEqual({"a/A.csproj"}, projects.blamed(["x.cs(1,2): error CS1: bad [%s/a/A_k2x_wpftmp.csproj::TargetFramework=net11.0]" % projects.folder, "warning [%s/b/B.csproj]" % projects.folder]))
+
+    def test_builds_that_wait_together_are_one_build(self):
+        self.name("ann", "bob", "eve")
+        folder = self.checkout()
+
+        def together(*wanted):
+            """Starts the builds while eve changes the code, lets them go, and returns what each said."""
+            self.assertEqual(0, self.run_as("id-eve", "editing", "all", cwd=folder).returncode)
+            programs = [subprocess.Popen([str(HERE / "schat"), "build", *projects], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-" + who), cwd=folder,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for who, *projects in wanted]
+            chat = schat.Chat(self.path)
+            try:
+                for _ in range(100):
+                    if chat.db.execute("SELECT count(*) FROM waiting").fetchone()[0] == len(wanted):
+                        break
+                    time.sleep(0.1)
+            finally:
+                chat.close()
+            self.assertFalse(os.path.exists(os.path.join(folder, "built.txt")))
+            self.run_as("id-eve", "editing", "--done", cwd=folder)
+            said = [(*program.communicate(timeout=30), program.returncode) for program in programs]
+            built = Path(folder, "built.txt")
+            text = built.read_text()
+            built.unlink()
+            return said, text
+        said, built = together(("ann", "A.csproj"), ("bob", "a/A.csproj", "C.csproj"))
+        self.assertEqual([0, 0], [code for _, _, code in said], said)
+        self.assertEqual(1, built.count("== yes"), built)
+        self.assertEqual((1, 1), (built.count("../a/A.csproj"), built.count("../c/C.csproj")), built)
+        self.assertEqual([], os.listdir(os.path.join(folder, "tmp")))
+        Path(folder, "broken").touch()  # the error is A's: ann hears of it, and bob, who wants B, does not
+        said, built = together(("ann", "A.csproj"), ("bob", "B.csproj"))
+        self.assertEqual([1, 0], [code for _, _, code in said], said)
+        self.assertIn("error CS1: bad", said[0][0])
+        self.assertNotIn("error CS1: bad", said[1][0])
+        for more in ("restore: error NU1101: no package [x.slnx]\n", "y.cs(1,2): error CS2: far [%s/c/C.csproj]\n" % folder):  # nobody's project: all hear of it
+            Path(folder, "broken").write_text(more)
+            said, _ = together(("ann", "A.csproj"), ("bob", "B.csproj"))
+            self.assertEqual([1, 1], [code for _, _, code in said], said)
+        self.assertEqual(1, built.count("== yes"), built)
+
+    def test_a_mark_for_files_lets_other_builds_go_on(self):
+        self.name("ann", "bob")
+        folder = self.checkout()
+        self.assertEqual(0, self.run_as("id-ann", "editing", "--in", "a/Own.cs", "a new parameter", cwd=folder).returncode)
+        self.assertEqual(0, self.run_as("id-bob", "build", "B.csproj", cwd=folder).returncode)
+        chat = schat.Chat(self.path)
+        try:
+            uses = schat.Projects(folder).closure(["a/A.csproj"])
+            chat.ask_builds("id-bob:1", folder, ["a/A.csproj"], uses)
+            self.assertIsNone(chat.take_slot("id-bob:1", "bob", "build", folder=folder))
+            self.assertEqual("ann changes code in this folder", chat.why_not("id-bob:1", "build"))
+            self.assertIsNone(chat.take_slot("id-bob:2", "bob", "build", folder=folder))  # one that does not say what it builds
+        finally:
+            chat.close()
+
+    def test_a_build_whose_builder_is_gone_waits_again(self):
+        self.name("ann", "bob")
+        chat = schat.Chat(self.path)
+        try:
+            for who in ("id-ann:1", "id-bob:2"):
+                chat.ask_builds(who, "/one", ["a/A.csproj"], {"a/A.csproj"})
+            self.assertEqual(1, chat.take_slot("id-ann:1", "ann", "build", folder="/one"))
+            self.assertIsNone(chat.take_slot("id-bob:2", "bob", "build", folder="/one"))
+            self.assertEqual({"id-ann:1": ["a/A.csproj"], "id-bob:2": ["a/A.csproj"]}, chat.take_builds("id-ann:1", "/one"))
+            self.assertEqual("id-ann:1", chat.asked_builds("id-bob:2")[0][1])
+            chat.db.execute("DELETE FROM locks")  # killed: its slot ran out
+            self.assertEqual([("a/A.csproj", None, None, None)], chat.asked_builds("id-bob:2"))
+        finally:
+            chat.close()
+
     def test_a_build_that_waits_for_a_mark_keeps_no_journey_out(self):
         self.name("ann", "bob", "eve")
         chat = schat.Chat(self.path)

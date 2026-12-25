@@ -126,6 +126,9 @@ class Chat:
             CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, jobs INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS paused(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS cards(folder TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+            CREATE TABLE IF NOT EXISTS scopes(person TEXT PRIMARY KEY, projects TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS builds(id INTEGER PRIMARY KEY AUTOINCREMENT, folder TEXT NOT NULL, project TEXT NOT NULL, person TEXT NOT NULL,
+                asked REAL NOT NULL, builder TEXT, code INTEGER, log TEXT);
         """)
         if self.missing_columns():
             with self.transaction():
@@ -499,6 +502,8 @@ class Chat:
         marked = {(folders.get(other), other) for lock, other, _ in holders if lock.startswith(EDITING)}
         ready = marked & {(folders.get(p), session_of(p)) for p, in self.db.execute("SELECT person FROM waiting WHERE name='build' AND seen>?", (now - QUEUE,))}
 
+        scopes = self.scopes()
+
         def spoiled(person, kind):
             """A build writes the files that other builds and journeys of its folder use, and fails on code that somebody has half changed."""
             for lock, other, holder in holders if kind in SLOTS and folders.get(person) else ():
@@ -508,7 +513,7 @@ class Chat:
                     return "%s builds in this folder" % holder
                 if kind == "build" and kind_of(lock) == "journey":
                     return "%s tests what is in this folder" % holder
-                if kind == "build" and lock.startswith(EDITING) and other != session_of(person) and not {(folders[person], other), (folders[person], session_of(person))} <= ready:
+                if kind == "build" and lock.startswith(EDITING) and other != session_of(person) and not {(folders[person], other), (folders[person], session_of(person))} <= ready and not apart(scopes, person, other):
                     return "%s changes code in this folder" % holder
         reason = full(session, kind, self.about(person), (what, person) in jumps) or disturbed(kind) or spoiled(person, kind)
         if reason:
@@ -524,7 +529,7 @@ class Chat:
             its, folder = wanted if wanted in SLOTS else kind_of(wanted), folders.get(other)
             if its == "journey" and folder in closed:
                 continue  # it waits for that build itself
-            if its == "build" and folder and now - since >= PATIENCE and not any(f == folder and by != session_of(other) for f, by in marks):
+            if its == "build" and folder and now - since >= PATIENCE and not any(f == folder and by != session_of(other) and not apart(scopes, other, by) for f, by in marks):
                 closed.add(folder)
             # An emulator, or a build of the same folder, that waited long keeps new journeys out: else they could follow one another for ever
             waited = kind == "journey" and (its == "emulator" and now - since >= PATIENCE or its == "build" and folder in closed and folder == folders.get(person))
@@ -560,6 +565,55 @@ class Chat:
             self.db.execute("INSERT OR REPLACE INTO locks VALUES(?,?,?,?,?,?)", ("%s-%d" % (kind, free), person, name, note, now, now + SLOT_LIFE))
             return free
 
+    def scopes(self):
+        return {person: set(json.loads(projects)) for person, projects in self.db.execute("SELECT person,projects FROM scopes")}
+
+    def set_scope(self, person, projects):
+        self.db.execute("DELETE FROM scopes WHERE person=?", (person,))
+        if projects:
+            self.db.execute("INSERT INTO scopes VALUES(?,?)", (person, json.dumps(sorted(projects))))
+
+    # Builds that say only which projects they want (schat build). The code on the disk is the same for all of them, so the first that gets
+    # a slot builds, in one go, what all that wait in the folder have asked for.
+
+    def ask_builds(self, person, folder, projects, uses):
+        with self.transaction():
+            if not self.db.execute("SELECT 1 FROM builds WHERE person=?", (person,)).fetchone():  # else this program went on as a newer version
+                self.db.executemany("INSERT INTO builds(folder,project,person,asked) VALUES(?,?,?,?)", [(folder, p, person, time.time()) for p in projects])
+            self.set_scope(person, uses)
+            return self.db.execute("SELECT min(asked) FROM builds WHERE person=?", (person,)).fetchone()[0]
+
+    def asked_builds(self, person):
+        """project, who builds it, exit code, log, of the requests of a program. One whose builder is gone waits again."""
+        with self.transaction():
+            self.db.execute("UPDATE builds SET builder=NULL WHERE code IS NULL AND builder IS NOT NULL AND builder NOT IN (SELECT person FROM locks WHERE until>?)", (time.time(),))
+            return self.db.execute("SELECT project,builder,code,log FROM builds WHERE person=? ORDER BY id", (person,)).fetchall()
+
+    def take_builds(self, person, folder):
+        """For a program that has its slot: its own requests and those of all that wait in the folder now, except where a third session
+        changes the code. Returns {program: [projects]}."""
+        with self.transaction():
+            now, scopes, taken = time.time(), self.scopes(), {}
+            waiting = {r[0] for r in self.db.execute("SELECT person FROM waiting WHERE name='build' AND seen>?", (now - QUEUE,))}
+            marks = [r[0] for r in self.db.execute("SELECT l.person FROM locks l JOIN programs p ON p.person=l.person WHERE l.name LIKE ? AND l.until>? AND p.folder=?", (EDITING + "%", now, folder))]
+            asking = {session_of(p) for p in waiting | {person}}
+            for project, other in self.db.execute("SELECT project,person FROM builds WHERE folder=? AND builder IS NULL AND code IS NULL ORDER BY person<>?, id", (folder, person)).fetchall():
+                if other == person or other in waiting and not any(m != session_of(other) and m not in asking and not apart(scopes, other, m) for m in marks):
+                    taken.setdefault(other, []).append(project)
+                    self.db.execute("UPDATE builds SET builder=? WHERE person=? AND project=?", (person, other, project))
+            for other in taken:
+                self.db.execute("DELETE FROM waiting WHERE person=?", (other,))
+            return taken
+
+    def end_build(self, person, other, project, code, log):
+        self.db.execute("UPDATE builds SET code=?,log=? WHERE builder=? AND person=? AND project=? AND code IS NULL", (code, log, person, other, project))
+
+    def forget_builds(self, person):
+        """At the end of a program: its own requests go, and what it had begun for others waits again."""
+        with self.transaction():
+            self.db.execute("DELETE FROM builds WHERE person=? OR asked<?", (person, time.time() - 86400))
+            self.db.execute("UPDATE builds SET builder=NULL WHERE builder=? AND code IS NULL", (person,))
+
     def keep_slot(self, person):
         self.db.execute("UPDATE locks SET until=? WHERE person=?", (time.time() + SLOT_LIFE, person))
 
@@ -569,6 +623,7 @@ class Chat:
                 self.db.execute("DELETE FROM %s WHERE person=? OR at<?" % table, (person, time.time() - 86400))
             self.db.execute("DELETE FROM locks WHERE person=?", (person,))
             self.db.execute("DELETE FROM waiting WHERE person=?", (person,))
+            self.db.execute("DELETE FROM scopes WHERE person=?", (person,))
 
     def record(self, person, kind, command, waited, seconds, code):
         self.db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)", (session_of(person), kind, command, waited, seconds, code, time.time()))
@@ -716,12 +771,13 @@ class Chat:
                          "why": self.why_not_there(on, person, kind) or "next"})
         return rows
 
-    def set_editing(self, person, name, folder, minutes, note):
-        """Until its end no other session's build starts in this folder. Returns who builds there now: they may see a half changed file."""
+    def set_editing(self, person, name, folder, minutes, note, projects=None):
+        """Until its end no other session's build starts in this folder, or none that uses these projects. Returns who builds there now: they may see a half changed file."""
         lock = (EDITING + name).lower()
         with self.transaction():
             self.db.execute("DELETE FROM locks WHERE name=?", (lock,))
             self.db.execute("DELETE FROM programs WHERE person=?", (person,))
+            self.set_scope(person, projects if minutes else None)
             if not minutes:
                 return []
             now = time.time()
@@ -1104,6 +1160,215 @@ def folder_of(path="."):
     return str(next((p for p in (path, *path.parents) if (p / ".git").exists()), path))
 
 
+def apart(scopes, build, mark):
+    """Whether a build uses no project that a mark is about. Without a scope it is about all."""
+    return bool(scopes.get(build) and scopes.get(mark)) and not scopes[build] & scopes[mark]
+
+
+class Projects:
+    """The MSBuild projects of a checkout, read from the text of their files: a project uses every other one whose file name it mentions,
+    itself or in a file it imports. That can be too many, which costs only a wait."""
+    NAME = re.compile(r"([^\"';<>|]*?)([\w.+-]+\.(?:cs|vb|fs)?proj)\b", re.I)
+    PATH = re.compile(r"(?:Include|Project)\s*=\s*\"([^\"]*[\\/][^\"]*)\"", re.I)
+    SHARED = ("Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "global.json", "NuGet.config")
+
+    def __init__(self, folder):
+        self.folder, self.known = Path(folder), {}
+        listed = [subprocess.run(["git", "-C", str(folder), "ls-files", "-z", *options], capture_output=True, text=True).stdout.split("\0")
+                  for options in (["--recurse-submodules"], ["--others", "--exclude-standard", "--", "*proj"])]
+        self.all = sorted({f for f in listed[0] + listed[1] if re.search(r"\.(?:cs|vb|fs)?proj$", f, re.I) and (self.folder / f).is_file()})
+        self.folders = {}
+        for project in self.all:
+            self.folders.setdefault(os.path.dirname(project), []).append(project)
+        self.names = {}
+        for project in self.all:
+            self.names.setdefault(os.path.basename(project).lower(), []).append(project)
+
+    def find(self, text):
+        """The project a person means: a path from here or from the checkout, or a file name, which must be the only one."""
+        for path in (Path(text), self.folder / text):
+            relative = os.path.relpath(path.resolve(), self.folder.resolve())
+            if relative in self.all:
+                return relative
+        found = self.names.get(os.path.basename(text).lower()) or self.names.get(text.lower() + ".csproj") or []
+        if len(found) != 1:
+            raise ChatError("%s: %s" % (text, "which one? " + ", ".join(found) if found else "there is no such project here."))
+        return found[0]
+
+    def read(self, project):
+        """What a project mentions: other projects, and files and folders outside its own."""
+        if project not in self.known:
+            uses, links, todo, seen = set(), {project}, [project], set()
+            while todo:
+                file = todo.pop()
+                if file in seen:
+                    continue
+                seen.add(file)
+                here = os.path.dirname(file)
+                text = re.sub(r"<!--.*?-->", "", (self.folder / file).read_text(encoding="utf-8", errors="replace"), flags=re.S)
+                for path, name in self.NAME.findall(text):
+                    named = self.names.get(name.lower(), [])
+                    exact = os.path.normpath(os.path.join(here, (path + name).strip().replace("\\", "/")))
+                    uses.update([exact] if exact in named else named)
+                for value in self.PATH.findall(text):
+                    if found := self.outside(value, here, os.path.dirname(project)):
+                        links.add(found)
+                        if found.endswith((".props", ".targets")):
+                            todo.append(found)
+            self.known[project] = uses - {project}, links
+        return self.known[project]
+
+    def outside(self, value, here, home):
+        value = re.sub(r"\$\((?:MSBuildThisFileDirectory|MSBuildProjectDirectory)\)[\\/]?", "", value).replace("\\", "/")
+        places = [here]
+        if "$(" in value:
+            value = value[value.rindex(")") + 1:].lstrip("/")
+            places = ["", *(str(p) for p in Path(here).parents)]
+        value = value.split("*")[0].rstrip("/")
+        for place in places if value else ():
+            path = os.path.normpath(os.path.join(place, value))
+            if path != "." and not path.startswith("..") and (self.folder / path).exists():
+                return None if (path + "/").startswith(home + "/") and home else path
+
+    def closure(self, projects):
+        seen, todo = set(), list(projects)
+        while todo:
+            project = todo.pop()
+            if project not in seen:
+                seen.add(project)
+                todo += self.read(project)[0]
+        return seen
+
+    def blamed(self, lines):
+        """The projects at the end of MSBuild's error lines: file(1,2): error CS1002: ; expected [/checkout/a/A.csproj]"""
+        found = set()
+        for line in lines:
+            if match := re.search(r"\berror\b.*\[([^\]]+?proj)(?:::[^\]]*)?\]\s*$", line, re.I):
+                path = os.path.relpath(os.path.realpath(match[1]), os.path.realpath(self.folder))
+                path = re.sub(r"_\w+_wpftmp(?=\.\w+$)", "", path)  # WPF compiles a copy of the project first
+                found |= {path} & set(self.all)
+        return found
+
+    def with_files(self, files):
+        """The projects that compile these files. None when one belongs to none, as it may be about all."""
+        found = set()
+        for file in files:
+            path = os.path.relpath(Path(file).resolve() if Path(file).exists() else self.folder.resolve() / file, self.folder.resolve())
+            homes = [str(p) if str(p) != "." else "" for p in (Path(path), *Path(path).parents)]
+            own = next((self.folders[h] for h in homes if h in self.folders), [])
+            linked = [p for p in self.all if any((path + "/").startswith(link + "/") for link in self.read(p)[1])]
+            if path.startswith("..") or os.path.basename(path) in self.SHARED or not own and not linked:
+                return None
+            found |= {*own, *linked}
+        return found
+
+
+def rules_of(folder):
+    """builds.json beside the database: {"<checkout>": {"build": ["dotnet", "build", "{project}"], "environment": {"NAME": "value"}}}"""
+    try:
+        rules = json.loads(database_path().with_name("builds.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        rules = {}
+    return next((rule for path, rule in rules.items() if folder and os.path.realpath(path) == os.path.realpath(folder)), {})
+
+
+def build_variables(person, folder):
+    """MSBuild starts as many processes as it sees processors, and keeps them for the next build."""
+    return {"DOTNET_PROCESSOR_COUNT": str(BUILD_CORES), "MSBUILDDISABLENODEREUSE": "1", **rules_of(folder).get("environment", {}), **os.environ, "SCHAT_SLOT": person}
+
+
+BUILD = ["dotnet", "build", "{project}", "-c", "Debug", "-nologo", "-v", "q"]
+
+
+def build(chat, person, name, folder, projects, poll=1.0, about=None):
+    """Has projects of a checkout built with the code that is on the disk now, by this program or by one that waited beside it. Returns the exit code."""
+    me, told, known = "%s:%d" % (person, os.getpid()), None, Projects(folder)
+    roots = list(dict.fromkeys(known.find(p) for p in projects))
+    words = "build " + " ".join(os.path.basename(r) for r in roots)
+
+    def stop(number, _):
+        raise KeyboardInterrupt
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        since = chat.ask_builds(me, folder, roots, known.closure(roots))
+        while True:
+            rows = chat.asked_builds(me)
+            if all(code is not None for _, _, code, _ in rows):
+                break
+            if any(builder is None and code is None for _, builder, code, _ in rows):
+                slot = chat.take_slot(me, name, "build", words[:80], False, folder, words, about)
+                if slot:
+                    began, taken = time.time(), chat.take_builds(me, folder)
+                    wanted = list(dict.fromkeys(p for them in taken.values() for p in them))
+                    print("schat: build-%d%s" % (slot, ", with what %d others wait for: %s" % (len(taken) - 1, " ".join(map(os.path.basename, wanted))) if len(taken) > 1 else ""), file=sys.stderr, flush=True)
+                    code, log, failed = build_together(chat, me, person, folder, wanted)
+                    if not failed <= known.closure(wanted):
+                        failed = set()  # it cannot be told whom these errors concern: all
+                    for other, theirs in taken.items():
+                        for project in theirs:
+                            bad = code and (not failed or failed & known.closure([project]))
+                            chat.end_build(me, other, project, code if bad else 0, log)
+                    chat.record(me, "build", words, began - since, time.time() - began, code)
+                    chat.free_slot(me)
+                    continue
+                now = "schat: waits, " + re.sub(r"\d+\.\d", lambda m: "%d" % float(m.group()), chat.why_not(me, "build") or "next")
+            else:
+                now = "schat: another session's build does it too"
+            if now != told:
+                print(now, file=sys.stderr, flush=True)
+                told = now
+            time.sleep(poll)
+            renew()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        chat.forget_builds(me)
+        chat.free_slot(me)
+    for project, _, code, log in rows:
+        print("%s: %s, %s" % (project, "FAILED" if code else "built", log))
+    for log in {log for _, _, code, log in rows if code}:
+        lines, uses = Path(log).read_text(encoding="utf-8", errors="replace").splitlines(), known.closure(r[0] for r in rows if r[2])
+        errors = [line for line in lines if re.search(r"\berror\b", line, re.I) and (not known.blamed([line]) or known.blamed([line]) & uses)]
+        print("\n".join(list(dict.fromkeys(line.strip()[:400] for line in errors))[:20] or lines[-20:]))
+    return max(code for _, _, code, _ in rows)
+
+
+def build_together(chat, me, person, folder, projects):
+    """One build of several projects: MSBuild builds what they share once, and what has nothing to do with each other side by side.
+    Returns the exit code, the log and the projects with errors; none when an error does not name its project, as those of a restore."""
+    logs = database_path().with_name("builds")
+    logs.mkdir(exist_ok=True)
+    for old in sorted(logs.glob("*.log"))[:-60]:
+        old.unlink(missing_ok=True)
+    log, target, child = logs / ("%d.log" % (time.time_ns() // 1000000)), projects[0], None
+    if len(projects) > 1:  # in the checkout, where global.json and NuGet.config are found
+        (Path(folder) / "tmp").mkdir(exist_ok=True)
+        solution = Path(folder) / "tmp" / ("schat-build-%d.slnx" % os.getpid())
+        solution.write_text("<Solution>\n%s</Solution>\n" % "".join('  <Project Path="../%s" />\n' % p.replace("&", "&amp;") for p in projects), encoding="utf-8")
+        target = os.path.relpath(solution, folder)
+    command = [w.replace("{project}", target) for w in rules_of(folder).get("build", BUILD)]
+    try:
+        with open(log, "wb") as output:
+            child = subprocess.Popen(["nice", "-n", "10", *command], cwd=folder, env=build_variables(person, folder), stdin=subprocess.DEVNULL,
+                                     stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+            while child.poll() is None:
+                try:
+                    child.wait(SLOT_LIFE / 4)
+                except subprocess.TimeoutExpired:
+                    chat.keep_slot(me)
+        errors = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if re.search(r"\berror [A-Z]+\d+", line)]
+        known = Projects(folder)
+        return abs(child.returncode), str(log), set() if any(not known.blamed([line]) for line in errors) else known.blamed(errors)
+    finally:
+        if child and child.poll() is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+        if len(projects) > 1:
+            solution.unlink(missing_ok=True)
+
+
 def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None):
     """Waits for a slot, runs the command in it and returns its exit code."""
     me, told, hinted, since = "%s:%d" % (person, os.getpid()), None, False, time.time()
@@ -1128,6 +1393,8 @@ def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None):
                     now_with_guess = now + "; starts in about %s (schat line)" % minutes_of(mine[-1]["start"]) if mine else now
                     since -= LONG_WAIT if mine and mine[-1]["start"] > LONG_WAIT else 0
                 print(now if told else now_with_guess, file=sys.stderr, flush=True)
+                if not told and kind == "build":
+                    print("schat: when it only builds projects, better: schat build X.csproj Y.csproj. What all wait for in a folder is then built in one go", file=sys.stderr, flush=True)
                 told = now
             if not hinted and time.time() - since > LONG_WAIT:
                 hinted = True
@@ -1140,10 +1407,7 @@ def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None):
             renew()
         began = time.time()
         asked = chat.db.execute("SELECT at FROM programs WHERE person=?", (me,)).fetchone()
-        variables = dict(os.environ, SCHAT_SLOT=person)
-        if kind == "build":  # MSBuild starts as many processes as it sees processors, and keeps them for the next build
-            variables.setdefault("DOTNET_PROCESSOR_COUNT", str(BUILD_CORES))
-            variables.setdefault("MSBUILDDISABLENODEREUSE", "1")
+        variables = build_variables(person, folder) if kind == "build" else {**rules_of(folder).get("environment", {}), **os.environ, "SCHAT_SLOT": person}
         if kind in PORTS:
             variables["DEVFLOW_AGENT_PORT"] = str(port_of(kind, slot))
         print("schat: %s-%d%s" % (kind, slot, ", port " + variables["DEVFLOW_AGENT_PORT"] if kind in PORTS else ""), file=sys.stderr, flush=True)
@@ -1717,6 +1981,9 @@ def main(arguments=None):
     p.add_argument("--about", type=float, metavar="MINUTES", help="how long it will take; without it, as long as the last times")
     p.add_argument("kind", choices=sorted(SLOTS))
     p.add_argument("program", nargs=argparse.REMAINDER, metavar="command")
+    p = add("build", help="have projects of this checkout built with the code on the disk, in one go with what the others wait for")
+    p.add_argument("--about", type=float, metavar="MINUTES", help="how long it will take; without it, as long as the last times")
+    p.add_argument("projects", nargs="+", metavar="PROJECT", help="a path, or the file name")
     p = add("check", help="have uncommitted files checked on another machine: a snapshot of them and a task for a session there")
     p.add_argument("--on", default="", metavar="MACHINE", help="which machine, when there are several")
     p.add_argument("-r", "--room", default="general")
@@ -1731,6 +1998,7 @@ def main(arguments=None):
     p = add("editing", help="other sessions' builds in this folder wait while you make a change that does not compile until it is complete")
     p.add_argument("note", nargs="*")
     p.add_argument("-m", "--minutes", type=float, default=10, help="at most 20")
+    p.add_argument("--in", dest="files", action="append", default=[], metavar="FILE", help="a file or folder you change: only builds that use it wait; more than one: again")
     p.add_argument("--done", action="store_true", help="the code compiles again")
     p = add("disk", help="show the free disk space")
     p.add_argument("--watch", type=float, metavar="GB", help="return when less is free, or when it falls quickly")
@@ -1884,11 +2152,14 @@ def main(arguments=None):
         if options.command == "editing":
             if not options.done and not (options.note and 0 < options.minutes <= 20):
                 raise ChatError("Say what you change, at most 20 minutes: schat editing -m 10 <what>. When it compiles again: schat editing --done")
-            others = chat.set_editing(person, name, folder_of(), 0 if options.done else options.minutes, " ".join(options.note))
+            others = chat.set_editing(person, name, folder_of(), 0 if options.done else options.minutes, " ".join(options.note),
+                                       Projects(folder_of()).with_files(options.files) if options.files and not options.done else None)
             print("Builds in this folder may start again." if options.done else "Other sessions' builds in %s wait for %g minutes, or until: schat editing --done" % (folder_of(), options.minutes))
             if others:
                 print("%s builds here now: save nothing that does not compile before it has ended." % ", ".join(others))
             return 0
+        if options.command == "build":
+            return build(chat, person, name, folder_of(), options.projects, about=options.about and options.about * 60)
         if options.command == "run":
             command = options.program[1:] if options.program[:1] == ["--"] else options.program
             if not command:

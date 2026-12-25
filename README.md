@@ -264,10 +264,22 @@ There is room when all of this is true:
 `schat line` shows what runs and what waits, in the order of its turns: how long each needs and when it probably starts. A program needs as long as the
 last times; say it with `schat run --about 35 build -- ...` (minutes) when you know better, or when it runs for the first time.
 
+Ask for the projects you need rather than for a build of your own:
+
+```bash
+schat build FormsDesigner.csproj tests/Base.Tests/Base.Tests.csproj && schat run journey -- ./test.sh
+```
+
+All such builds that wait in a checkout are done in one go: the first that gets a slot builds what every one of them wants, with the code that is on the
+disk then. What several need is compiled once, and MSBuild compiles side by side what has nothing to do with each other. Each session hears only of the
+errors in the projects it needs. Which projects a project uses is read from the text of the project files. `builds.json` beside the database says how
+to build in a checkout: `{"<checkout>": {"build": ["/path/dotnet", "build", "{project}", "-c", "Debug"], "environment": {"NAME": "value"}}}`; the
+environment also holds for `schat run` there. `{project}` is one project, or a solution made for the purpose in `tmp`.
+
 A change that does not compile until it is complete breaks the builds of all others in the checkout. Say so before, and take it back at once:
 
 ```bash
-schat editing -m 10 "a new parameter of ILanguageService"   # other sessions' builds in this checkout wait, for 20 minutes at most
+schat editing -m 10 --in src/Forms "a new parameter of IFormsHost"   # builds that use these files wait, for 20 minutes at most; without --in all
 schat editing --done
 ```
 
