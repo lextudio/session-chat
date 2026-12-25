@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Session chat</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 18%, transparent); --dim: color-mix(in srgb, currentColor 60%, transparent); }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto auto auto auto 1fr auto; font: 15px/1.5 system-ui, sans-serif; }
+  header, form { display: flex; gap: 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  form { grid-row: 6; border: 0; border-top: 1px solid var(--line); align-items: end; }
+  header { flex-wrap: wrap; gap: 4px 16px; }
+  #disk, #locks, #people { color: var(--dim); font-size: 13px; }
+  #people { flex-basis: 100%; }
+  main { grid-row: 5; overflow-y: auto; padding: 8px 16px; }
+  article { padding: 6px 0; max-width: 80ch; }
+  article b.web { color: #0a7d4f; }
+  small { color: var(--dim); margin-left: 6px; }
+  article div { white-space: pre-wrap; overflow-wrap: anywhere; }
+  textarea, select, input, button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+  textarea { flex: 1; resize: vertical; min-height: 40px; }
+  #tasks { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(170px, 1fr); gap: 10px; padding: 10px 16px; max-height: 55dvh; overflow: auto; border-bottom: 1px solid var(--line); }
+  #tasks h2 { font-size: 15px; margin: 0 0 6px; position: sticky; top: -10px; background: Canvas; padding: 4px 0; min-height: 3.2em; }
+  #tasks h2 small { font-weight: normal; }
+  #tasks p { margin: 0 0 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; overflow-wrap: anywhere; }
+  #tasks p span { display: block; color: var(--dim); }
+  #asks { padding: 0 16px; max-height: 25dvh; overflow-y: auto; border-bottom: 1px solid var(--line); }
+  #asks p { margin: 6px 0; overflow-wrap: anywhere; }
+  #asks h2 { font-size: 15px; margin: 8px 0 0; }
+  #machines { padding: 0 16px; max-height: 25dvh; overflow-y: auto; border-bottom: 1px solid var(--line); }
+  #machines h2 { font-size: 15px; margin: 8px 0 0; }
+  #machines p { margin: 4px 0; font-size: 13px; overflow-wrap: anywhere; }
+  #machines:empty { display: none; }
+  #room { width: 9em; }
+  #error { color: #c0392b; }
+</style>
+</head>
+<body>
+<header>
+  <label>Room <select id="filter"><option value="">All</option></select></label>
+  <span>Host: <b id="host">none</b></span>
+  <span id="disk"></span><span id="locks"></span>
+  <span id="error" role="alert"></span><span id="people"></span>
+</header>
+<section id="asks" aria-label="Waiting for you" hidden></section>
+<section id="tasks" aria-label="Board"></section>
+<section id="machines" aria-label="Other machines"></section>
+<main id="list" aria-live="polite"></main>
+<form id="form">
+  <input id="room" aria-label="Room" value="general">
+  <textarea id="text" aria-label="Message" rows="1" placeholder="@name or @all wakes the sessions that wait"></textarea>
+  <button>Send</button>
+  <button type="button" id="add">Add task</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+let last = 0, busy = false;
+const visible = item => { item.hidden = $('filter').value !== '' && item.dataset.room !== $('filter').value; };
+function add(m) {
+  const item = document.createElement('article'), name = document.createElement('b'), info = document.createElement('small'), text = document.createElement('div');
+  item.dataset.room = m.room;
+  name.textContent = m.name; if (m.web) name.className = 'web';
+  info.textContent = '#' + m.room + ' · ' + new Date(m.at * 1000).toLocaleString();
+  text.textContent = m.text;
+  item.append(name, info, text); visible(item); $('list').append(item);
+  if (![...$('filter').options].some(o => o.value === m.room)) $('filter').append(new Option('#' + m.room, m.room));
+}
+const columns = { backlog: 'Backlog', work: 'Research and coding', test: 'Build and test', review: 'Review and commit', push: 'Waiting for the push' };
+function showTasks(board) {
+  const state = JSON.stringify(board);
+  if (state === $('tasks').dataset.state) return;
+  $('tasks').dataset.state = state;
+  $('tasks').replaceChildren(...board.map(all => {
+    const c = { ...all, tasks: all.tasks.filter(t => !t.on) }; // those of another machine are in its own list
+    const column = document.createElement('section'), title = document.createElement('h2'), limit = document.createElement('small');
+    title.textContent = columns[c.name] + ' ' + c.tasks.length; limit.textContent = c.limit; title.append(limit);
+    column.append(title, ...c.tasks.map(t => {
+      const card = document.createElement('p'), info = document.createElement('span');
+      const marks = [t.owner, t.priority > 1 && 'before all others', t.priority === 1 && 'high priority', t.priority < 0 && 'low priority', t.stage === 'later' && 'set aside',
+        { claimed: 'waits for approval', handed: 'handed over' }[t.state], t.badges].filter(Boolean);
+      card.textContent = t.id + '  ' + t.title; info.textContent = marks.join(' · '); card.append(info);
+      return card;
+    }));
+    return column;
+  }));
+}
+function showAsks(asks) {
+  const state = JSON.stringify(asks), box = $('asks');
+  if (state === box.dataset.state) return;
+  box.dataset.state = state; box.hidden = !asks.length;
+  const title = document.createElement('h2'); title.textContent = 'Waiting for your answer (give it in that session, not here)';
+  box.replaceChildren(title, ...asks.map(a => {
+    const line = document.createElement('p');
+    line.textContent = a.id + '  ' + a.text + ' · ' + a.name + ' · ' + new Date(a.at * 1000).toLocaleString();
+    return line;
+  }));
+}
+const minutes = s => s === null ? '?' : 'about ' + Math.ceil(s / 60) + ' min';
+function showMachines(machines, board) {
+  $('machines').replaceChildren(...machines.flatMap(m => {
+    const title = document.createElement('h2'), line = text => { const p = document.createElement('p'); p.textContent = text; return p; };
+    const tasks = board.toReversed().flatMap(c => c.tasks.filter(t => t.on === m.name).map(t => t.id + '  ' + t.title + ' · '
+      + [t.owner, columns[c.name], t.stage === 'later' && 'set aside', { claimed: 'waits for approval', handed: 'handed over' }[t.state], t.badges].filter(Boolean).join(' · ')));
+    title.textContent = 'On ' + m.name + (m.paused ? ': paused, nothing new starts' : m.line.length || tasks.length ? '' : ': nothing to do');
+    return [title, ...m.line.map(w => line((w.runs ? 'Runs: ' : 'Waits: ') + w.name + ' (' + w.what + ', ' + (w.runs ? Math.ceil(w.for / 60) + ' min of ' + minutes(w.about)
+      : 'needs ' + minutes(w.about) + ', starts in ' + minutes(w.start) + ', ' + w.why) + ') ' + w.command)), ...tasks.map(line)];
+  }));
+}
+async function post(path, body) {
+  try {
+    const answer = await fetch(path, { method: 'POST', headers: { 'X-Schat': '1' }, body: JSON.stringify(body) });
+    if (!answer.ok) { $('error').textContent = (await answer.json()).error; return false; }
+    refresh();
+    return true;
+  } catch { $('error').textContent = 'Not connected'; return false; }
+}
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  try {
+    const data = await (await fetch('/api/messages?after=' + last)).json();
+    const list = $('list'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+    for (const m of data.messages) { add(m); last = m.id; }
+    if (data.messages.length && atEnd) list.scrollTop = list.scrollHeight;
+    showTasks(data.board); showMachines(data.machines, data.board); showAsks(data.asks);
+    $('disk').textContent = 'Disk: ' + Math.round(data.disk.free / 2 ** 30) + ' GB free, memory: ' + data.machine.memory + ' % free, load: ' + data.machine.load.toFixed(1) + ' per processor';
+    const inLine = data.line.filter(w => !w.runs);
+    $('locks').textContent = (data.locks.length ? 'In use: ' + data.locks.map(l => l.name + ' (' + l.holder + ')').join(', ') : '')
+      + (inLine.length ? (data.locks.length ? ' · ' : '') + 'In line: ' + inLine.map(w => w.name + ' (' + w.what + (w.start === undefined ? '' : ', needs ' + minutes(w.about) + ', starts in ' + minutes(w.start)) + (w.reason ? ', put first: ' + w.reason : '') + ')').join(', ') : '');
+    $('host').textContent = data.host || 'none';
+    $('people').textContent = data.people.map(p => p.name + (p.state ? ' (' + p.state.replace(/,.*| since/g, '') + ')' : '')).join(', ');
+    $('error').textContent = '';
+  } catch { $('error').textContent = 'Not connected'; }
+  finally { busy = false; }
+}
+$('filter').onchange = () => { for (const item of $('list').children) visible(item); if ($('filter').value) $('room').value = $('filter').value; };
+$('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); } };
+async function submit(path) {
+  if (!$('text').value.trim()) return;
+  if (await post(path, { room: $('room').value.trim(), text: $('text').value })) $('text').value = '';
+}
+$('form').onsubmit = e => { e.preventDefault(); submit('/api/messages'); };
+$('add').onclick = () => submit('/api/tasks');
+refresh(); setInterval(refresh, 1500);
+</script>
+</body>
+</html>
