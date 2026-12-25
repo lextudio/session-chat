@@ -1232,6 +1232,34 @@ class SchatTests(unittest.TestCase):
         Path(self.path).with_name("builds.json").write_text(json.dumps({folder: {"build": ["sh", "build.sh", "{project}"], "environment": {"RULE": "yes"}}}))
         return folder
 
+    def test_everybody_says_what_it_does_and_nobody_is_kept_out(self):
+        self.env.pop("SCHAT_LIMITS", None)
+        self.name("ann", "bob", "cy", "dan", "eve")
+        self.assertEqual(0, self.run_as("id-ann", "doing", "-m", "5", "commits", "in", "OpenDevelop").returncode)
+        running = [subprocess.Popen([str(HERE / "schat"), "run", kind, "--", "sh", "-c", "echo up; read x"], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-" + who),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                   for who, kind in (("bob", "build"), ("cy", "build"), ("dan", "journey"), ("dan", "build"), ("eve", "build"))]
+        self.assertEqual(["up\n"] * 5, [p.stdout.readline() for p in running])  # five at once, in one folder
+        said = self.run_as(None, "doing").stdout
+        self.assertIn("ann  commits in OpenDevelop  (since", said)
+        for what in ("build-1", "build-2", "build-3", "build-4", "journey-1"):
+            self.assertIn(what + " runs", said)
+        beside = self.run_as("id-ann", "run", "build", "--", "true")
+        self.assertEqual(0, beside.returncode)
+        self.assertIn("beside bob: build-", beside.stderr)
+        waits = subprocess.Popen([str(HERE / "schat"), "run", "--after", "bob", "--after", "ann", "build", "--", "echo", "ran"], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-eve"),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertIn("waits for bob and ann", waits.stderr.readline())
+        running[0].communicate("\n", 20)
+        self.assertEqual(2, self.run_as("id-eve", "run", "--after", "nobody", "build", "--", "true").returncode)
+        self.assertIsNone(waits.poll())  # ann still commits
+        self.assertEqual(0, self.run_as("id-ann", "doing", "--done").returncode)
+        self.assertEqual("ran\n", waits.communicate(timeout=20)[0])
+        for program in running[1:]:
+            program.communicate("\n", 20)
+        for old in (["card", "take", "OpenDevelop", "why"], ["card", "check", "commit"], ["editing", "a change"]):
+            self.assertEqual(0, self.run_as("id-ann", *old).returncode)
+
     def test_the_projects_a_build_uses(self):
         projects = schat.Projects(self.checkout())
         self.assertEqual({"a/A.csproj", "core/Core.csproj"}, projects.closure([projects.find("A.csproj")]))

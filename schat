@@ -44,6 +44,9 @@ SMALL = 60  # seconds: what needs no longer may run beside two others, and pass 
 # Points in use at a time, and sessions that build or run a journey at a time, with one more for something small; one that only holds a device
 # keeps nobody out. With 4 and 2, 720 minutes of waiting stood against 280 of work in three hours, on a machine half idle
 CAPACITY, TESTERS = map(int, os.environ.get("SCHAT_LIMITS", "5,3").split(","))
+# The machine is not shared out any more: each session says what it does ("schat doing"), and whoever wants to start something reads that and
+# decides itself. The rules above hold only where SCHAT_LIMITS asks for them, and for a program that was in line before (QUEUED)
+RULES, QUEUED = "SCHAT_LIMITS" in os.environ, set()
 BUSY_LOAD, LOW_MEMORY = 2.0, 20  # nothing starts beside others above this load per processor, or below this percentage of free memory
 BUSY_FOR_MORE = 1.2  # and nothing that takes more than one point above this load
 PATIENCE = 600  # seconds after which a program starts on a busy machine all the same, and comes before those of a higher priority
@@ -73,7 +76,7 @@ SILENCE = 30  # seconds without a word from another machine's program after whic
 
 
 # What a session on another machine may do here, through gate(); 'hold' too, which is no command of its own. Locks and devices are that machine's own affair
-SHARED = ("name", "send", "read", "wait", "history", "task", "host", "ask", "who", "board", "rooms", "line", "locks", "capacity")
+SHARED = ("name", "send", "read", "wait", "history", "task", "host", "ask", "who", "board", "rooms", "line", "doing", "locks", "capacity")
 MARK = "\x1e"  # begins a line from the gate for the other machine's client, not for its session; clean() keeps it out of messages
 
 
@@ -127,6 +130,7 @@ class Chat:
             CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, jobs INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS paused(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS cards(folder TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+            CREATE TABLE IF NOT EXISTS doing(person TEXT PRIMARY KEY, words TEXT NOT NULL, at REAL NOT NULL, until REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS scopes(person TEXT PRIMARY KEY, projects TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS builds(id INTEGER PRIMARY KEY AUTOINCREMENT, folder TEXT NOT NULL, project TEXT NOT NULL, person TEXT NOT NULL,
                 asked REAL NOT NULL, builder TEXT, code INTEGER, log TEXT);
@@ -309,6 +313,51 @@ class Chat:
         row = self.db.execute("SELECT about FROM programs WHERE person=?", (person,)).fetchone()
         return row and row[0]
 
+    def say(self, person, words, minutes):
+        """What this session does or is about to do, for the others to read; no words: nothing any more."""
+        self.db.execute("DELETE FROM doing WHERE person=?", (person,))
+        if words:
+            self.db.execute("INSERT INTO doing VALUES(?,?,?,?)", (person, " ".join(clean(words).split())[:400], time.time(), time.time() + minutes * 60))
+
+    def programs_of(self):
+        """The builds and journeys of each session, on every machine: those that run, and those that wait for somebody."""
+        now, found = time.time(), {}
+        about = {r[0]: r[1:] for r in self.db.execute("SELECT person,command,folder,about FROM programs")}
+        rows = [(*r, True) for r in self.db.execute("SELECT name,person,at FROM locks WHERE until>? ORDER BY at", (now,))]
+        rows += [(*r, False) for r in self.db.execute("SELECT name,person,since FROM waiting WHERE seen>? ORDER BY since", (now - QUEUE,))]
+        for what, person, at, runs in rows:
+            if kind_of(what.rpartition(":")[2]) or what in SLOTS:
+                command, folder, needs = about.get(person, ("", None, None))
+                found.setdefault(session_of(person), []).append({"id": person, "what": what, "runs": runs, "for": now - at, "about": needs, "command": command, "folder": folder or ""})
+            elif not what.startswith(EDITING):
+                found.setdefault(session_of(person), []).append({"id": person, "what": "holds " + what if runs else "waits for " + what, "runs": runs, "for": now - at, "about": None, "command": "", "folder": ""})
+        return found
+
+    def doing(self):
+        """What every session does: what it says, its programs, and what Claude Code shows. Those with something to read come first."""
+        now, programs = time.time(), self.programs_of()
+        said = {r[0]: r[1:] for r in self.db.execute("SELECT person,words,at,until FROM doing WHERE until>?", (now,))}
+        rows = [{"id": person, "name": name, "says": said.get(person, ("",))[0], "since": said[person][1] if person in said else None, "until": said[person][2] if person in said else None,
+                 "programs": programs.get(person, []), "state": words or "last seen " + stamp(seen), "seen": seen} for person, name, seen, _, _, words in self.states()]
+        return sorted(rows, key=lambda r: (not r["programs"] and not r["says"], -r["seen"]))
+
+    def in_the_way(self, person, names):
+        """For a program that chose to wait for these sessions: ids of their programs that run now, or of the sessions themselves when they only say that they do something."""
+        rows = {r["name"].lower(): r for r in self.doing()}
+        found = set()
+        for name in names:
+            row = rows.get(name.lstrip("@").lower())
+            if not row:
+                raise ChatError("Nobody is called '%s'. See: schat doing" % name)
+            running = {p["id"] for p in row["programs"] if p["runs"]} - {person}
+            found |= running or ({row["id"]} if row["says"] and row["id"] != session_of(person) else set())
+        return found
+
+    def still_there(self, ids):
+        now = time.time()
+        here = {r[0] for r in self.db.execute("SELECT person FROM locks WHERE until>?", (now,))} | {r[0] for r in self.db.execute("SELECT person FROM doing WHERE until>?", (now,))}
+        return ids & here
+
     def board(self):
         """The columns of the board, each with its limit and its tasks. Only 'later' and 'push' are set by hand: what a session works on
         is the first task of its plate, and that one is in 'test' or 'review' while the session has the slot or the lock for it."""
@@ -472,6 +521,8 @@ class Chat:
 
     def why_not(self, person, what, nested=False):
         """Why a program of a session cannot start a build or a journey, or take a device, now; None when it can."""
+        if not RULES and person not in QUEUED:
+            return None
         now, kind, session = time.time(), what if what in SLOTS else kind_of(what), session_of(person)
         taken = [r[0] for r in self.db.execute("SELECT name FROM locks WHERE until>?", (now,))]
         if kind in SLOTS and sum(kind_of(t) == kind for t in taken) >= SLOTS[kind]:
@@ -549,19 +600,19 @@ class Chat:
             return busy(*machine(), BUSY_LOAD if needs <= 1 else BUSY_FOR_MORE)
         return None
 
-    def take_slot(self, person, name, kind, note="", nested=False, folder=None, command="", about=None):
+    def take_slot(self, person, name, kind, note="", nested=False, folder=None, command="", about=None, hold=False):
         """Takes one of the slots of a kind when the machine has room for it. person is the program's own id, so that one session can
-        have several. folder: whose files it uses, see folder_of. about: the seconds it needs, else a guess. Returns its number, or None; why_not tells why."""
+        have several. folder: whose files it uses, see folder_of. about: the seconds it needs, else a guess. hold: it waits for somebody. Returns its number, or None; why_not tells why."""
         now = time.time()
         with self.transaction():
             if not self.db.execute("SELECT 1 FROM programs WHERE person=?", (person,)).fetchone():
                 self.db.execute("INSERT INTO programs VALUES(?,?,?,?,?)", (person, command, folder, about or self.estimate(session_of(person), kind, command), now))
             self.db.execute("DELETE FROM waiting WHERE seen<=?", (now - QUEUE,))
             self.db.execute("INSERT INTO waiting VALUES(?,?,?,?,?) ON CONFLICT(name,person) DO UPDATE SET seen=excluded.seen", (kind, person, name, now, now))
-            if self.why_not(person, kind, nested):
+            if hold or self.why_not(person, kind, nested):
                 return None
             taken = [r[0] for r in self.db.execute("SELECT name FROM locks WHERE until>?", (now,))]
-            free = next(i for i in range(1, SLOTS[kind] + 1) if "%s-%d" % (kind, i) not in taken)
+            free = next(i for i in range(1, len(taken) + 2) if "%s-%d" % (kind, i) not in taken)
             self.db.execute("DELETE FROM waiting WHERE name=? AND person=?", (kind, person))
             self.db.execute("INSERT OR REPLACE INTO locks VALUES(?,?,?,?,?,?)", ("%s-%d" % (kind, free), person, name, note, now, now + SLOT_LIFE))
             return free
@@ -716,6 +767,8 @@ class Chat:
 
     def why_not_there(self, on, person, kind):
         """Why a program cannot start on another machine now; None when it can."""
+        if not RULES:
+            return None
         running, jobs = self.running(on), self.jobs(on)
         folders = dict(self.db.execute("SELECT person,folder FROM programs"))
 
@@ -967,7 +1020,7 @@ class Chat:
                 need(not on or machine_of(person) == on, "is for a session on " + on)
                 waits = self.unfinished(after)
                 need(not waits, "comes after task " + ", ".join(map(str, waits)))
-                at_once = is_host or shared == PUSH or ((read_only or from_user) and not shared)
+                at_once = not RULES or is_host or shared == PUSH or ((read_only or from_user) and not shared)
                 need(at_once or host, "cannot be claimed: there is no host to approve it (schat host <name>)")
                 owner, owner_name = person, name
                 state, text = ("approved", "I take task %d: %s") if at_once else ("claimed", "@" + host[1] + " I claim task %d: %s")
@@ -1284,7 +1337,7 @@ def build_variables(person, folder):
 BUILD = ["dotnet", "build", "{project}", "-c", "Debug", "-nologo", "-v", "q"]
 
 
-def build(chat, person, name, folder, projects, poll=1.0, about=None):
+def build(chat, person, name, folder, projects, poll=1.0, about=None, after=()):
     """Has projects of a checkout built with the code that is on the disk now, by this program or by one that waited beside it. Returns the exit code."""
     me, told, known = "%s:%d" % (person, os.getpid()), None, Projects(folder)
     roots = list(dict.fromkeys(known.find(p) for p in projects))
@@ -1295,12 +1348,14 @@ def build(chat, person, name, folder, projects, poll=1.0, about=None):
     before = signal.signal(signal.SIGTERM, stop)
     try:
         since = chat.ask_builds(me, folder, roots, known.closure(roots))
+        waits_for = start(chat, me, after)
         while True:
             rows = chat.asked_builds(me)
             if all(code is not None for _, _, code, _ in rows):
                 break
             if any(builder is None and code is None for _, builder, code, _ in rows):
-                slot = chat.take_slot(me, name, "build", words[:80], False, folder, words, about)
+                waits_for = chat.still_there(waits_for)
+                slot = chat.take_slot(me, name, "build", words[:80], False, folder, words, about, bool(waits_for))
                 if slot:
                     began, taken = time.time(), chat.take_builds(me, folder)
                     wanted = list(dict.fromkeys(p for them in taken.values() for p in them))
@@ -1323,7 +1378,7 @@ def build(chat, person, name, folder, projects, poll=1.0, about=None):
                     chat.record(me, "build", words, began - since, time.time() - began, code)
                     chat.free_slot(me)
                     continue
-                now = "schat: waits, " + re.sub(r"\d+\.\d", lambda m: "%d" % float(m.group()), chat.why_not(me, "build") or "next")
+                now = "schat: waits for " + " and ".join(after) if waits_for else "schat: waits, " + re.sub(r"\d+\.\d", lambda m: "%d" % float(m.group()), chat.why_not(me, "build") or "next")
             else:
                 now = "schat: another session's build does it too"
             if now != told:
@@ -1381,7 +1436,35 @@ def build_together(chat, me, person, folder, projects):
             solution.unlink(missing_ok=True)
 
 
-def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None):
+def start(chat, me, after):
+    """For a program that begins: whom it waits for. It says who else is at work, unless the session chose already."""
+    if chat.db.execute("SELECT 1 FROM waiting WHERE person=? AND seen>?", (me, time.time() - QUEUE)).fetchone() and not after:
+        QUEUED.add(me)  # in line since a version that shared out the machine
+    if not after and not RULES:
+        for row in chat.doing():
+            for p in row["programs"]:
+                if p["id"] != me and p["runs"] and row["id"] != session_of(me):
+                    print("schat: beside " + program_text(row["name"], p), file=sys.stderr, flush=True)
+    return chat.in_the_way(me, after)
+
+
+def program_text(name, p):
+    return "%s: %s %s, %d min%s  | %s%s" % (name, p["what"], "runs" if p["runs"] else "waits", p["for"] / 60 + 1, " of about %d" % (p["about"] / 60 + 1) if p["about"] else "",
+                                           p["command"][-90:], "  in " + p["folder"].replace(str(Path.home()), "~") if p["folder"] else "")
+
+
+def show_doing(chat):
+    load, free = machine()
+    print("%s\nMachine: load %.1f per processor, %d%% of the memory free" % (NOTICE, load, free))
+    for row in chat.doing():
+        if not row["programs"] and not row["says"] and time.time() - row["seen"] > 3600:
+            continue
+        print("\n%s  %s" % (row["name"], "%s  (since %s, until %s)" % (row["says"], stamp(row["since"]), stamp(row["until"])) if row["says"] else "says nothing; " + row["state"]))
+        for p in row["programs"]:
+            print("    " + program_text(p["what"], p).partition(": ")[2])
+
+
+def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None, after=()):
     """Waits for a slot, runs the command in it and returns its exit code."""
     me, told, hinted, since = "%s:%d" % (person, os.getpid()), None, False, time.time()
     child, nested = None, os.environ.get("SCHAT_SLOT") == person
@@ -1394,25 +1477,29 @@ def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None):
             raise KeyboardInterrupt
     before = signal.signal(signal.SIGTERM, stop)
     try:
+        waits_for = set() if nested else start(chat, me, after)
         while True:
-            slot = chat.take_slot(me, name, kind, words[:80], nested, folder, words, about)
+            waits_for = chat.still_there(waits_for)
+            slot = chat.take_slot(me, name, kind, words[:80], nested, folder, words, about, bool(waits_for))
             if slot:
                 break
-            now = "schat: waits, " + re.sub(r"\d+\.\d", lambda m: "%d" % float(m.group()), chat.why_not(me, kind, nested) or "next")
+            now = "schat: waits for " + " and ".join(after) if waits_for else "schat: waits, " + re.sub(r"\d+\.\d", lambda m: "%d" % float(m.group()), chat.why_not(me, kind, nested) or "next")
             if now != told:
-                if not told:
+                if not told and waits_for:
+                    now_with_guess = now
+                elif not told:
                     mine = [r for r in chat.forecast() if not r["runs"] and r["name"] == name and r["what"] == kind and r["command"] == words]
                     now_with_guess = now + "; starts in about %s (schat line)" % minutes_of(mine[-1]["start"]) if mine else now
                     since -= LONG_WAIT if mine and mine[-1]["start"] > LONG_WAIT else 0
                 print(now if told else now_with_guess, file=sys.stderr, flush=True)
-                if not told and kind == "build":
+                if not told and kind == "build" and RULES:
                     print("schat: when it only builds projects, better: schat build X.csproj Y.csproj. What all wait for in a folder is then built in one go", file=sys.stderr, flush=True)
                 told = now
-            if not hinted and time.time() - since > LONG_WAIT:
+            if not hinted and not waits_for and time.time() - since > LONG_WAIT:
                 hinted = True
                 for on in free_machines(chat, me, kind, folder):
                     print("schat: %s is free. What needs no Mac can be checked there, uncommitted files too: schat check --what \"...\" <files>" % on, file=sys.stderr, flush=True)
-            for reminder in chat.remind(person):
+            for reminder in chat.remind(person) if RULES else ():
                 print("schat: " + reminder, file=sys.stderr, flush=True)
                 chat.send("schat", "schat", "general", "@%s %s" % (name, reminder))
             time.sleep(poll)
@@ -1865,7 +1952,7 @@ class Handler(BaseHTTPRequestHandler):
                              "tasks": [dict(zip(("id", "room", "title", "author", "state", "owner"), t[:6]), badges=badges(*t[8:]).strip()) for t in chat.tasks()],
                              "asks": [dict(zip(("id", "name", "text", "at"), a)) for a in chat.asks()],
                              "locks": [dict(zip(("name", "holder", "note", "at", "until"), l)) for l in chat.locks() if ":" not in l[0]],
-                             "cards": chat.show_cards(),
+                             "cards": chat.show_cards(), "doing": chat.doing(),
                              "machines": [{"name": m, "jobs": chat.jobs(m), "paused": chat.paused(m), "line": chat.forecast_there(m)} for m in chat.machines()],
                              "line": [dict(row, reason=jumps.get((row["what"], row["name"]), "")) for row in chat.forecast()],
                              "disk": dict(zip(("free", "total"), free_space()))})
@@ -1988,13 +2075,19 @@ def main(arguments=None):
     actions.add_parser("add", help="give a repository a card, and the hooks that ask for it").add_argument("what", metavar="folder")
     actions.add_parser("check", help="for the hooks").add_argument("what", choices=("commit", "push"))
     add("locks", help="list what is reserved").add_argument("--on", default="", metavar="MACHINE", help="only on that machine")
+    p = add("doing", help="what every session does now; with words: say what you do")
+    p.add_argument("-m", "--minutes", type=float, default=30, help="for how long it probably holds, up to 240 (default: 30)")
+    p.add_argument("--done", action="store_true", help="you do nothing any more that others need to know")
+    p.add_argument("words", nargs="*")
     p = add("run", help="run a build or an IDE journey when the machine has room for it, with a port of its own")
     p.add_argument("--apart", action="store_true", help="a program that neither writes nor uses what is built in this folder")
     p.add_argument("--about", type=float, metavar="MINUTES", help="how long it will take; without it, as long as the last times")
+    p.add_argument("--after", action="append", default=[], metavar="NAME", help="wait until what this session runs now has ended, or what it says it does; more than one: again")
     p.add_argument("kind", choices=sorted(SLOTS))
     p.add_argument("program", nargs=argparse.REMAINDER, metavar="command")
     p = add("build", help="have projects of this checkout built with the code on the disk, in one go with what the others wait for")
     p.add_argument("--about", type=float, metavar="MINUTES", help="how long it will take; without it, as long as the last times")
+    p.add_argument("--after", action="append", default=[], metavar="NAME", help="wait until what this session runs now has ended, or what it says it does; more than one: again")
     p.add_argument("projects", nargs="+", metavar="PROJECT", help="a path, or the file name")
     p = add("check", help="have uncommitted files checked on another machine: a snapshot of them and a task for a session there")
     p.add_argument("--on", default="", metavar="MACHINE", help="which machine, when there are several")
@@ -2044,6 +2137,9 @@ def main(arguments=None):
     if options.command == "gate":
         return gate(options.machine)
 
+    if not RULES and options.command in ("card", "editing", "next", "focus", "capacity", "host"):  # scripts still have them
+        print("schat: there is no '%s' any more, nobody has to ask. Read what the others do: schat doing. Say what you do: schat doing -m 20 \"...\"" % options.command, file=sys.stderr)
+        return 0
     if options.command == "card" and options.action == "check":
         return check_card(options.what)
 
@@ -2067,6 +2163,9 @@ def main(arguments=None):
             for person, name, seen, _, _, words in chat.states():
                 tasks = chat.plate(person)
                 print("%s  %s%s" % (name, words or "last seen " + stamp(seen), "  (tasks: %s)" % ", ".join(str(t[0]) for t in tasks) if tasks else ""))
+            return 0
+        if options.command == "doing" and not options.words and not options.done or not RULES and options.command in ("board", "line"):
+            show_doing(chat)
             return 0
         if options.command == "board":
             print("%s\nMachine: load %.1f per processor, %d%% of the memory free" % ((NOTICE,) + machine()))
@@ -2161,6 +2260,11 @@ def main(arguments=None):
         if not name:
             raise ChatError("Name this session first: schat name <short-name>")
         chat.touch(person, os.environ.get("CLAUDE_CODE_SESSION_ID") if session else None)
+        if options.command == "doing":
+            if not options.done and not 0 < options.minutes <= 240:
+                raise ChatError("Up to 240 minutes; say it again when it takes longer.")
+            chat.say(person, "" if options.done else " ".join(options.words), options.minutes)
+            return 0
         if options.command == "editing":
             if not options.done and not (options.note and 0 < options.minutes <= 20):
                 raise ChatError("Say what you change, at most 20 minutes: schat editing -m 10 <what>. When it compiles again: schat editing --done")
@@ -2171,12 +2275,12 @@ def main(arguments=None):
                 print("%s builds here now: save nothing that does not compile before it has ended." % ", ".join(others))
             return 0
         if options.command == "build":
-            return build(chat, person, name, folder_of(), options.projects, about=options.about and options.about * 60)
+            return build(chat, person, name, folder_of(), options.projects, about=options.about and options.about * 60, after=options.after)
         if options.command == "run":
             command = options.program[1:] if options.program[:1] == ["--"] else options.program
             if not command:
                 raise ChatError("What shall run? schat run %s -- <command>" % options.kind)
-            return run(chat, person, name, options.kind, command, folder=None if options.apart else folder_of(), about=options.about and options.about * 60)
+            return run(chat, person, name, options.kind, command, folder=None if options.apart else folder_of(), about=options.about and options.about * 60, after=options.after)
         if options.command == "check":
             others = [on for on in chat.machines() if listed_repositories().get(on)]
             if options.task is not None:
