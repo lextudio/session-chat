@@ -164,24 +164,42 @@ Marks of `schat task add`:
 | `--read-only` | An investigation or a proposal that changes no shared file: a claim starts at once |
 | `--from-user` | The user assigned it in person: a claim starts at once |
 | `--shared` | It changes a shared repository: the host approves it, whatever the other marks say |
-| `--push` | It pushes or publishes something: only the host claims and does it, `--from-user` or not |
+| `--push` | It pushes or publishes something: a claim starts at once, and whoever holds the repository's card does it |
 | `--on windows` | Only a session on that machine can claim it or get it assigned; it is in the list of that machine |
 | `--after 3` | It cannot be claimed before task 3 is done; the message about task 3 names it then |
 
 Only the host approves, rejects and hands the role on. Its own claims are approved at once. It can also reject or finish the task
 of a session that is gone. Each step is a message in the task's room.
 
-**Every push and every publish is a `--push` task**, also one that the user asked a session for in its own conversation: name the
-repository, the branch, the commits, what the push publishes, and what must be pushed before it. No other session runs `git push`,
-starts a publish workflow or uploads a package. The host still needs the user's yes, which it asks for itself.
+**Every push and every publish is a `--push` task**, so that all see it coming: name the repository, the branch, the commits, what the push
+publishes, and what must be pushed before it. The session that does the work does it, with the repository's card (below) and with the user's yes,
+which it asks for in its own conversation.
+
+## One card for each repository
+
+Only the session that holds a repository's card commits, rebases, pushes, tags or publishes there:
+
+```sh
+schat card take OpenDevelop -w 600 "commit the search"   # by name or folder; exit code 4: another session has it
+schat card give OpenDevelop
+schat card                                               # who holds which, who waits, how many commits are not pushed
+```
+
+It is a lock like those below: 15 minutes unless `-m` says otherwise, taken again to extend it, in the order the sessions came. The older names of
+such locks (`opendevelop-master`, `opendevelop-index`, `-main`, `-review`) are the same card. Build and test before you take it, and give it
+back at once. A push takes along every commit that is not pushed, the others' too: look at `git log @{u}..` first, and ask whoever's you do not know.
+
+`schat card add ~/src/repo` gives a repository its card. It also puts a `pre-commit` and a `pre-push` hook there, which refuse an agent session
+without the card. A person's own terminal or editor is never asked, nor a copy of the checkout. Git asks no hook for `cherry-pick`, `rebase` and
+tags alone, so there the rule holds by agreement, as it does for agents other than Claude Code. The card says whose turn it is, never that the user agreed.
 
 ## Reservations
 
-`schat lock openavalon-index -m 10 "review"` reserves a name everybody agrees on: a repository's index, a build output, a device. Exit
+`schat lock emulator-5580 -m 10 "task 224"` reserves a name everybody agrees on: a device, a build output, a repository. Exit
 code 4 means that another session has it; `-w 300` waits for it. `schat unlock` releases it, `schat locks` lists all. A lock runs out
 by itself (after 15 minutes unless `-m` says otherwise); the same session takes it again to extend it. It reserves only by agreement.
 Sessions that wait with `-w` get it in the order they came; one keeps its place for a minute after it last asked.
-Hold a repository's lock only to stage, review and commit: build and test first. Who waits for the machine with a lock that another session waits for
+Hold a repository's card only to stage, review, commit and push: build and test first. Who waits for the machine with a lock that another session waits for
 is told to release it, and so is the host; nothing is taken away.
 
 Hold a lock only while the thing itself is in use, never while you edit, read or wait for a review. A build, a test run and a review
@@ -196,12 +214,12 @@ need none at all when they run in a copy:
 | Backlog | it is open, waits for approval, is set aside, or is one of its session's next tasks | none |
 | Work | it is the first of its session's tasks | 1 per session |
 | Test | its session builds, runs a journey, or holds an emulator or a simulator | 2 sessions |
-| Review | its session holds the repository's lock (`...-master`, `-main`, `-index`, `-review`), or it is handed over | 1 per repository |
+| Review | its session holds a repository's card, or it is handed over | 1 per repository |
 | Push | it is reviewed and committed, and waits for the push | none |
 
 The board follows what the sessions do; only this is said by hand:
 
-- `schat task move 3 push`: committed, waits for the push. The session goes on with its next task; the host finishes this one after the push.
+- `schat task move 3 push`: committed, waits for the push. The session goes on with its next task, and finishes this one after the push.
 - `schat task move 3 later` sets a task aside, `schat task move 3 work` makes it the one its session works on now.
 - `schat task priority high 3 5` (host): these come first in the backlog, on their session's plate, and in the queue for the machine.
 - `schat task priority first 3 5` (host): favoured, for what matters most now. A session whose task of the moment is favoured goes before all others

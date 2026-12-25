@@ -7,13 +7,13 @@
 <style>
   :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 18%, transparent); --dim: color-mix(in srgb, currentColor 60%, transparent); }
   * { box-sizing: border-box; }
-  body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto auto auto auto 1fr auto; font: 15px/1.5 system-ui, sans-serif; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto auto auto auto auto 1fr auto; font: 15px/1.5 system-ui, sans-serif; }
   header, form { display: flex; gap: 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-  form { grid-row: 6; border: 0; border-top: 1px solid var(--line); align-items: end; }
+  form { grid-row: 7; border: 0; border-top: 1px solid var(--line); align-items: end; }
   header { flex-wrap: wrap; gap: 4px 16px; }
   #disk, #locks, #people { color: var(--dim); font-size: 13px; }
   #people { flex-basis: 100%; }
-  main { grid-row: 5; overflow-y: auto; padding: 8px 16px; }
+  main { grid-row: 6; overflow-y: auto; padding: 8px 16px; }
   article { padding: 6px 0; max-width: 80ch; }
   article b.web { color: #0a7d4f; }
   small { color: var(--dim); margin-left: 6px; }
@@ -31,7 +31,10 @@
   #machines { padding: 0 16px; max-height: 25dvh; overflow-y: auto; border-bottom: 1px solid var(--line); }
   #machines h2 { font-size: 15px; margin: 8px 0 0; }
   #machines p { margin: 4px 0; font-size: 13px; overflow-wrap: anywhere; }
-  #machines:empty { display: none; }
+  #machines:empty, #cards:empty { display: none; }
+  #cards { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px; max-height: 25dvh; overflow-y: auto; border-bottom: 1px solid var(--line); font-size: 13px; }
+  #cards span { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--dim); overflow-wrap: anywhere; }
+  #cards span.held { color: inherit; border-color: currentColor; }
   #room { width: 9em; }
   #error { color: #c0392b; }
 </style>
@@ -45,6 +48,7 @@
 </header>
 <section id="asks" aria-label="Waiting for you" hidden></section>
 <section id="tasks" aria-label="Board"></section>
+<section id="cards" aria-label="Repositories"></section>
 <section id="machines" aria-label="Other machines"></section>
 <main id="list" aria-live="polite"></main>
 <form id="form">
@@ -97,6 +101,15 @@ function showAsks(asks) {
   }));
 }
 const minutes = s => s === null ? '?' : 'about ' + Math.ceil(s / 60) + ' min';
+function showCards(cards) {
+  $('cards').replaceChildren(...cards.map(c => {
+    const item = document.createElement('span');
+    item.className = c.holder ? 'held' : '';
+    item.title = c.note;
+    item.textContent = [c.name + ': ' + (c.holder || 'free'), c.waiting.length && 'waiting: ' + c.waiting.join(', '), c.unpushed && c.unpushed + ' not pushed'].filter(Boolean).join(' · ');
+    return item;
+  }));
+}
 function showMachines(machines, board) {
   $('machines').replaceChildren(...machines.flatMap(m => {
     const title = document.createElement('h2'), line = text => { const p = document.createElement('p'); p.textContent = text; return p; };
@@ -123,7 +136,7 @@ async function refresh() {
     const list = $('list'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     for (const m of data.messages) { add(m); last = m.id; }
     if (data.messages.length && atEnd) list.scrollTop = list.scrollHeight;
-    showTasks(data.board); showMachines(data.machines, data.board); showAsks(data.asks);
+    showTasks(data.board); showMachines(data.machines, data.board); showCards(data.cards); showAsks(data.asks);
     $('disk').textContent = 'Disk: ' + Math.round(data.disk.free / 2 ** 30) + ' GB free, memory: ' + data.machine.memory + ' % free, load: ' + data.machine.load.toFixed(1) + ' per processor';
     const inLine = data.line.filter(w => !w.runs);
     $('locks').textContent = (data.locks.length ? 'In use: ' + data.locks.map(l => l.name + ' (' + l.holder + ')').join(', ') : '')

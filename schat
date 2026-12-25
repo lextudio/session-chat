@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -29,7 +30,7 @@ NAME = re.compile(r"[\w.-]{1,40}")
 MAX_TEXT = 20000
 HISTORY = 50
 QUEUE = 60  # seconds a session keeps its place in a lock's queue after it last asked
-PUSH = 2  # value of a task's "shared" for a push or a publish, which only the host claims (1: any shared repository)
+PUSH = 2  # value of a task's "shared" for a push or a publish, done by whoever holds the repository's card (1: any shared repository)
 COLLECT = 90  # seconds an ordinary mention waits for others before it wakes a session
 GB = 1 << 30
 SLOTS = {"build": 3, "journey": 3}  # how many of each run on this machine at a time (schat run)
@@ -124,6 +125,7 @@ class Chat:
                 seconds REAL NOT NULL, code INTEGER NOT NULL, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, jobs INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS paused(name TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS cards(folder TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
         """)
         if self.missing_columns():
             with self.transaction():
@@ -211,8 +213,7 @@ class Chat:
             if complete:
                 title += complete(task)
                 self.db.execute("UPDATE tasks SET title=? WHERE id=?", (title, task))
-            to = [host[1]] if shared == PUSH and host and host[0] != person else []
-            to += [n for p, n in self.db.execute("SELECT id,name FROM people WHERE seen>? ORDER BY seen DESC", (time.time() - 86400,))
+            to = [n for p, n in self.db.execute("SELECT id,name FROM people WHERE seen>? ORDER BY seen DESC", (time.time() - 86400,))
                    if on and machine_of(p) == on and p != person]
             self.send(person, name, room, "%sTask %d is open: %s%s" % ("".join("@%s " % n for n in to), task, title, badges(read_only, from_user, shared, after, on)),
                       urgent=bool(to))
@@ -231,8 +232,6 @@ class Chat:
                 room, title, _, state, owner_name, _, _, _, shared, _, on, _ = self.show_task(task)
                 if state in ("done", "handed"):
                     raise ChatError("Task %d is %s." % (task, "done" if state == "done" else "handed over by " + owner_name))
-                if shared == PUSH and row[0] != person:
-                    raise ChatError("Task %d is a push or a publish, which only the host does." % task)
                 if on and machine_of(row[0]) != on:
                     raise ChatError("Task %d is for a session on %s." % (task, on))
                 before = self.db.execute("SELECT owner FROM tasks WHERE id=?", (task,)).fetchone()[0]
@@ -270,8 +269,7 @@ class Chat:
             if to == "work" and top[0] is not None:
                 self.db.execute("UPDATE tasks SET place=?,priority=MAX(priority,?) WHERE id=?", (top[1] - 1, min(top[0], FAVOURED - 1), task))  # what is favoured is the host's to say
             if to == "push":
-                host = self.host()
-                self.send(person, name, room, "%sTask %d waits for the push: %s" % ("@%s " % host[1] if host and host[0] != person else "", task, title))
+                self.send(person, name, room, "Task %d waits for the push: %s" % (task, title))
 
     def set_priority(self, person, task, priority):
         host = self.host()
@@ -379,7 +377,7 @@ class Chat:
         waiting = self.db.execute("SELECT name,person,waiter FROM waiting WHERE seen>? AND since<=? ORDER BY since,rowid", (now - QUEUE, now - HELD)).fetchall()
         for lock, person, holder, at in self.db.execute("SELECT name,person,holder,at FROM locks WHERE until>?", (now,)).fetchall():
             kinds = [kind for kind, other, _ in waiting if kind in SLOTS and session_of(other) == person]
-            others = [waiter for what, other, waiter in waiting if what == lock and other != person]
+            others = [waiter for what, other, waiter in waiting if same_lock(what, lock) and other != person]
             if kinds and others and not kind_of(lock):
                 found.append((lock, at, person, holder, kinds[0], others[0]))
         return found
@@ -747,7 +745,7 @@ class Chat:
     def queue(self, what):
         """The sessions that wait for a lock: id, name. Who works on a favoured task goes before those that wait for less than 10 minutes."""
         now = time.time()
-        rows = self.db.execute("SELECT person,waiter,since FROM waiting WHERE name=? AND seen>? ORDER BY since,rowid", (what.lower(), now - QUEUE)).fetchall()
+        rows = [row[1:] for row in self.db.execute("SELECT name,person,waiter,since FROM waiting WHERE seen>? ORDER BY since,rowid", (now - QUEUE,)) if same_lock(row[0], what.lower())]
         return [row[:2] for row in sorted(rows, key=lambda row: now - row[2] < PATIENCE and not self.is_favoured(session_of(row[0])))]
 
     def lock(self, person, name, what, minutes, note="", wait=False):
@@ -759,14 +757,16 @@ class Chat:
             raise ChatError("A lock lasts up to 240 minutes; take it again to extend it.")
         now = time.time()
         with self.transaction():
-            row = self.db.execute("SELECT person,holder,until,at FROM locks WHERE name=? AND until>?", (what.lower(), now)).fetchone()
+            rows = [r for r in self.db.execute("SELECT person,holder,until,at,name FROM locks WHERE until>?", (now,)) if same_lock(r[4], what.lower())]
+            row = next((r for r in rows if r[0] != person), None) or next((r for r in rows if r[4] == what.lower()), None)
+            mine = bool(rows) and not (row and row[0] != person)  # perhaps under another name of the same card
             self.db.execute("DELETE FROM waiting WHERE seen<=?", (now - QUEUE,))
             if wait:
                 self.db.execute("INSERT INTO waiting VALUES(?,?,?,?,?) ON CONFLICT(name,person) DO UPDATE SET seen=excluded.seen", (what.lower(), person, name, now, now))
             if row and row[0] != person:
                 return row[1], row[2]
             first = self.queue(what)
-            if not row and first and first[0][0] != person:
+            if not mine and first and first[0][0] != person:
                 return first[0][1], None
             if not row and kind_of(what.lower()) in DEVICES:
                 reason = self.why_not(person, what.lower())
@@ -785,6 +785,61 @@ class Chat:
             if row[0] != person and not (host and host[0] == person):
                 raise ChatError("'%s' is locked by '%s'." % (what, row[1]))
             self.db.execute("DELETE FROM locks WHERE name=?", (what.lower(),))
+
+    def add_card(self, folder):
+        """Gives the repository in this folder a card and puts the hooks there that ask for it. Returns the card's name."""
+        folder = git(folder, "rev-parse", "--show-toplevel")
+        hooks = Path(git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks"
+        name = Path(folder).name
+        if not NAME.fullmatch(name + "-card"):
+            raise ChatError("The folder's name has other characters than letters, digits, '.', '_' and '-', or is too long.")
+        row = self.db.execute("SELECT folder FROM cards WHERE name=? COLLATE NOCASE", (name,)).fetchone()
+        if row and row[0] != folder:
+            raise ChatError("'%s' is the card of %s." % (name, row[0]))
+        texts = {hooks / hook: HOOK % (shlex.quote(str(Path(__file__).resolve())), hook[4:]) for hook in ("pre-commit", "pre-push")}
+        for path in texts:
+            if path.exists() and HOOK_MARK not in path.read_text(encoding="utf-8", errors="replace"):
+                raise ChatError("There is another %s already. Nothing was changed." % path)
+        hooks.mkdir(exist_ok=True)
+        for path, text in texts.items():
+            path.write_text(text, encoding="utf-8")
+            path.chmod(0o755)
+        self.db.execute("INSERT OR REPLACE INTO cards VALUES(?,?)", (folder, name))
+        return name
+
+    def cards(self):
+        """The repositories with a card: name and folder."""
+        return self.db.execute("SELECT name,folder FROM cards ORDER BY name COLLATE NOCASE").fetchall()
+
+    def card_of(self, where):
+        """The name of a card, from its name or a folder in its repository."""
+        for name, folder in self.cards():
+            if where.lower() == name.lower():
+                return name
+        folder = git(where, "rev-parse", "--show-toplevel") if os.path.isdir(where) else None
+        for name, other in self.cards():
+            if folder == other:
+                return name
+        raise ChatError("No repository '%s' has a card. All that have one: schat card list" % where)
+
+    def card_holder(self, name):
+        """Who holds a repository's card, under whatever name: id, name, note, until. None when it is free."""
+        lock = (name + "-card").lower()
+        return next((row[1:] for row in self.db.execute("SELECT name,person,holder,note,until FROM locks WHERE until>? ORDER BY at", (time.time(),)) if same_lock(row[0], lock)), None)
+
+    def give_card(self, person, name):
+        with self.transaction():
+            held = [lock for lock, other in self.db.execute("SELECT name,person FROM locks WHERE until>?", (time.time(),)).fetchall()
+                    if other == person and same_lock(lock, (name + "-card").lower())]
+            if not held:
+                raise ChatError("You do not hold the card of %s (any more)." % name)
+            self.db.executemany("DELETE FROM locks WHERE name=?", [(lock,) for lock in held])
+
+    def show_cards(self):
+        """For each repository its card's name, who holds it and why, who waits, and how many commits are not pushed (None: unknown)."""
+        return [{"name": name, "holder": holder[1] if holder else "", "note": holder[2] if holder else "", "until": holder[3] if holder else 0,
+                 "waiting": [w[1] for w in self.queue(name + "-card")], "unpushed": unpushed(folder)}
+                for name, folder in self.cards() for holder in [self.card_holder(name)]]
 
     def asks(self, everything=False):
         return self.db.execute("SELECT id,name,text,at,result FROM asks WHERE ? OR result IS NULL ORDER BY id", (everything,)).fetchall()
@@ -847,10 +902,9 @@ class Chat:
                 need(state == "open", "is " + shown)
                 on = self.db.execute("SELECT machine FROM tasks WHERE id=?", (task,)).fetchone()[0]
                 need(not on or machine_of(person) == on, "is for a session on " + on)
-                need(is_host or shared != PUSH, "is a push or a publish: only the host%s claims it" % (", '%s'," % host[1] if host else ""))
                 waits = self.unfinished(after)
                 need(not waits, "comes after task " + ", ".join(map(str, waits)))
-                at_once = is_host or ((read_only or from_user) and not shared)
+                at_once = is_host or shared == PUSH or ((read_only or from_user) and not shared)
                 need(at_once or host, "cannot be claimed: there is no host to approve it (schat host <name>)")
                 owner, owner_name = person, name
                 state, text = ("approved", "I take task %d: %s") if at_once else ("claimed", "@" + host[1] + " I claim task %d: %s")
@@ -925,11 +979,16 @@ def machine_of(person):
 
 def badges(read_only, from_user, shared, after, on=""):
     words = ["on " + on] if on else []
-    words += [w for w, on in (("from the user", from_user), ("read-only", read_only), ("shared repository", shared == 1), ("push or publish, for the host only", shared == PUSH)) if on]
+    words += [w for w, on in (("from the user", from_user), ("read-only", read_only), ("shared repository", shared == 1), ("push or publish", shared == PUSH)) if on]
     return "  [%s]" % ", ".join(words + (["after " + after.replace(",", ", ")] if after else [])) if words or after else ""
 
 
-REVIEW = re.compile(r"-(master|main|opendevelop|index|review|commit)$")  # locks held to stage, review and commit
+REVIEW = re.compile(r"-(card|master|main|opendevelop|index|review|commit)$")  # locks held to stage, review, commit and push: all are the repository's card
+
+
+def same_lock(one, other):
+    """Whether two lock names reserve the same thing: 'x-card', 'x-master' and 'x-index' are all the card of repository x."""
+    return one == other or bool(REVIEW.search(one) and REVIEW.search(other)) and REVIEW.sub("", one) == REVIEW.sub("", other)
 DEVICES = ("emulator", "simulator")
 RUN = re.compile(r"(%s)-\d+" % "|".join(SLOTS))
 
@@ -1226,6 +1285,46 @@ def git(folder, *arguments, **more):
     return result.stdout.strip()
 
 
+HOOK_MARK = "# Made by schat card add"
+HOOK = """#!/bin/sh
+""" + HOOK_MARK + """: an agent session needs the repository's card, a person does not.
+[ -n "$CLAUDE_CODE_HOST_SESSION_ID$CLAUDE_CODE_SESSION_ID" ] || exit 0
+exec %s card check %s
+"""
+UNPUSHED = {}
+
+
+def unpushed(folder):
+    """How many commits its branch has that are not on the server, as far as is known here; None without such a branch. Asked twice a minute at most."""
+    count, at = UNPUSHED.get(folder, (None, 0))
+    if time.time() - at > 30:
+        try:
+            count = int(git(folder, "rev-list", "--count", "@{upstream}..HEAD"))
+        except (ChatError, OSError, ValueError):
+            count = None
+        UNPUSHED[folder] = count, time.time()
+    return count
+
+
+def check_card(what):
+    """For the hooks: may this session commit or push here? A person's own terminal and a copy of the checkout are not asked."""
+    session = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not session:
+        return 0
+    folder = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    chat = Chat()
+    try:
+        name = next((n for n, f in chat.cards() if f == folder), None)
+        holder = name and chat.card_holder(name)
+        if not name or holder and holder[0] == session:
+            return 0
+        print("schat: no %s without the card of %s; %s. First: schat card take %s -w 600 \"why\"" % (what, name,
+              "%s has it until %s" % (holder[1], stamp(holder[3])) if holder else "it is free", name), file=sys.stderr)
+        return 4
+    finally:
+        chat.close()
+
+
 def listed_repositories():
     """git.json beside the database: {"<machine>": {"<name>": "<folder>"}}, what each other machine may fetch from and hand in to."""
     try:
@@ -1487,6 +1586,7 @@ class Handler(BaseHTTPRequestHandler):
                              "tasks": [dict(zip(("id", "room", "title", "author", "state", "owner"), t[:6]), badges=badges(*t[8:]).strip()) for t in chat.tasks()],
                              "asks": [dict(zip(("id", "name", "text", "at"), a)) for a in chat.asks()],
                              "locks": [dict(zip(("name", "holder", "note", "at", "until"), l)) for l in chat.locks() if ":" not in l[0]],
+                             "cards": chat.show_cards(),
                              "machines": [{"name": m, "jobs": chat.jobs(m), "paused": chat.paused(m), "line": chat.forecast_there(m)} for m in chat.machines()],
                              "line": [dict(row, reason=jumps.get((row["what"], row["name"]), "")) for row in chat.forecast()],
                              "disk": dict(zip(("free", "total"), free_space()))})
@@ -1549,7 +1649,7 @@ def main(arguments=None):
     p.add_argument("--read-only", action="store_true", help="an investigation or a proposal, changes no shared file: starts without the host")
     p.add_argument("--from-user", action="store_true", help="the user assigned it in person: starts without the host")
     p.add_argument("--shared", action="store_true", help="changes a shared repository: the host approves it in any case")
-    p.add_argument("--push", action="store_true", help="pushes or publishes something: only the host claims and does it")
+    p.add_argument("--push", action="store_true", help="pushes or publishes something: whoever holds the repository's card does it")
     p.add_argument("--on", default="", metavar="MACHINE", help="only for a session on that machine, such as windows")
     p.add_argument("--after", type=int, action="append", default=[], metavar="ID", help="only claimable when that task is done; repeatable")
     p.add_argument("title", nargs="+")
@@ -1597,6 +1697,17 @@ def main(arguments=None):
     p.add_argument("-m", "--minutes", type=float, default=15)
     p.add_argument("-w", "--wait", type=float, default=0, metavar="SECONDS", help="how long to wait for it")
     add("unlock", help="release it").add_argument("what")
+    p = add("card", help="each repository has one card; only the session that holds it commits and pushes there")
+    actions = p.add_subparsers(dest="action")
+    actions.add_parser("list", help="who holds which, who waits, and what is not pushed")
+    p = actions.add_parser("take", help="take or extend it; exit code 4: another session has it")
+    p.add_argument("what", metavar="repository", help="its name or folder")
+    p.add_argument("note", nargs="*")
+    p.add_argument("-m", "--minutes", type=float, default=15)
+    p.add_argument("-w", "--wait", type=float, default=0, metavar="SECONDS", help="how long to wait for it")
+    actions.add_parser("give", help="give it back").add_argument("what", metavar="repository")
+    actions.add_parser("add", help="give a repository a card, and the hooks that ask for it").add_argument("what", metavar="folder")
+    actions.add_parser("check", help="for the hooks").add_argument("what", choices=("commit", "push"))
     add("locks", help="list what is reserved").add_argument("--on", default="", metavar="MACHINE", help="only on that machine")
     p = add("run", help="run a build or an IDE journey when the machine has room for it, with a port of its own")
     p.add_argument("--apart", action="store_true", help="a program that neither writes nor uses what is built in this folder")
@@ -1630,7 +1741,7 @@ def main(arguments=None):
     p.add_argument("-p", "--port", type=int, default=8787)
     options, rest = parser.parse_known_args(arguments)
     # argparse takes an optional last argument as missing when an option stands before it: lock x -m 10 "why"
-    if rest and options.command == "lock" and not options.note and not any(r.startswith("-") for r in rest):
+    if rest and (options.command == "lock" or options.command == "card" and options.action == "take") and not options.note and not any(r.startswith("-") for r in rest):
         options.note = rest
     elif rest:
         parser.error("unrecognized arguments: " + " ".join(rest))
@@ -1649,6 +1760,9 @@ def main(arguments=None):
 
     if options.command == "gate":
         return gate(options.machine)
+
+    if options.command == "card" and options.action == "check":
+        return check_card(options.what)
 
     chat = Chat()
     here = machine_of(os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"))
@@ -1722,6 +1836,13 @@ def main(arguments=None):
                         lines.append("%s  %s, %d min, until %s%s" % (what.rpartition(":")[2], holder, (time.time() - at) / 60, stamp(until), "  " + note if note else ""))
                 return lines
             each_machine(locks_on)
+            return 0
+        if options.command == "card" and options.action in (None, "list"):
+            for card in chat.show_cards():
+                words = ["%s until %s%s" % (card["holder"], stamp(card["until"]), "  " + card["note"] if card["note"] else "") if card["holder"] else "free"]
+                words += ["waiting: " + ", ".join(card["waiting"])] if card["waiting"] else []
+                words += ["%d not pushed" % card["unpushed"]] if card["unpushed"] else []
+                print("%-24s %s" % (card["name"], " | ".join(words)))
             return 0
         if options.command == "line":
             each_machine(lambda on: ["paused, nothing new starts"] * (bool(on) and chat.paused(on)) + [line_text(row) for row in (chat.forecast_there(on) if on else chat.forecast())])
@@ -1853,12 +1974,22 @@ def main(arguments=None):
                 chat.close_ask(person, name, options.id, " ".join(options.text))
                 print("Question %d is closed." % options.id)
             return 0
-        if options.command == "lock":
+        if options.command == "card":
+            card = chat.add_card(options.what) if options.action == "add" else chat.card_of(options.what)
+            if options.action == "add":
+                print("%s has a card: schat card take %s \"why\"" % (card, card))
+                return 0
+            if options.action == "give":
+                chat.give_card(person, card)
+                print("The card of %s is free." % card)
+                return 0
+            options.what = card + "-card"
+        if options.command == "lock" or options.command == "card":
             end = deadline(options.wait)
             while True:
                 other = chat.lock(person, name, options.what, options.minutes, " ".join(options.note), options.wait > 0)
                 if not other:
-                    print("'%s' is yours for %g minutes: schat unlock %s" % (options.what, options.minutes, options.what))
+                    print("'%s' is yours for %g minutes: schat %s" % (options.what, options.minutes, "card give " + card if options.command == "card" else "unlock " + options.what))
                     if chat.queue(options.what):
                         print("Waiting for it: " + ", ".join(w[1] for w in chat.queue(options.what)))
                     return 0

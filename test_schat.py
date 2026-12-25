@@ -718,17 +718,83 @@ class SchatTests(unittest.TestCase):
         self.assertEqual({1: False, 2: True, 3: True, 4: False, 5: False}, states)
         self.assertIn("[from the user, shared repository]", self.run_as(None, "task", "list").stdout)
 
-    def test_only_the_host_claims_a_push(self):
+    def test_a_push_needs_no_approval_of_the_host(self):
         self.name("ann", "bob")
         self.run_as("id-ann", "host", "ann")
-        self.run_as("id-ann", "read")
-        self.run_as("id-bob", "task", "add", "--push", "--from-user", "Push repo master")
-        self.assertIn("@ann Task 1 is open: Push repo master  [from the user, push or publish, for the host only]",
-                      self.run_as("id-ann", "wait", "-m", "-t", "5").stdout)
-        refused = self.run_as("id-bob", "task", "claim", "1")
-        self.assertEqual(2, refused.returncode)
-        self.assertIn("only the host, 'ann', claims it", refused.stderr)
-        self.assertEqual(0, self.run_as("id-ann", "task", "claim", "1").returncode)
+        self.run_as("id-bob", "task", "add", "--push", "Push repo master")
+        self.assertIn("[push or publish]", self.run_as(None, "task", "list").stdout)
+        self.assertIn("is approved", self.run_as("id-bob", "task", "claim", "1").stdout)
+        self.assertEqual(0, self.run_as("id-bob", "task", "done", "1").returncode)
+
+    def repository(self, name):
+        folder = os.path.join(self.folder.name, name)
+        for command in (["init", "-q", "-b", "master", folder], ["-C", folder, "config", "user.name", "t"], ["-C", folder, "config", "user.email", "t@example.com"]):
+            subprocess.run(["git", *command], check=True)
+        return folder
+
+    def commit_as(self, person, folder, *arguments):
+        env = dict(self.env, CLAUDE_CODE_HOST_SESSION_ID=person) if person else self.env
+        return subprocess.run(["git", "-C", folder, *(arguments or ("commit", "-q", "--allow-empty", "-m", "x"))], env=env, capture_output=True, text=True)
+
+    def test_only_the_holder_of_the_card_commits_and_pushes(self):
+        self.name("ann", "bob")
+        folder, server = self.repository("Repo"), os.path.join(self.folder.name, "server.git")
+        subprocess.run(["git", "init", "-q", "--bare", server], check=True)
+        self.commit_as(None, folder, "remote", "add", "origin", server)
+        self.assertEqual(0, self.commit_as("id-ann", folder).returncode)  # no card yet
+        self.assertEqual(0, self.run_as("id-ann", "card", "add", folder).returncode)
+        refused = self.commit_as("id-ann", folder)
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn("schat card take Repo", refused.stderr)
+        self.assertEqual(0, self.run_as("id-ann", "card", "take", "repo", "-m", "5", "one", "commit").returncode)
+        self.assertEqual(0, self.commit_as("id-ann", folder).returncode)
+        self.assertIn("ann has it", self.commit_as("id-bob", folder).stderr)
+        push = ("push", "-q", "-u", "origin", "master")
+        self.assertNotEqual(0, self.commit_as("id-bob", folder, *push).returncode)
+        self.assertEqual(0, self.commit_as("id-ann", folder, *push).returncode)
+        self.assertEqual(0, self.commit_as("id-ann", folder).returncode)
+        self.assertRegex(self.run_as("id-bob", "card").stdout, r"Repo +ann until \S+  one commit \| 1 not pushed")
+        self.assertEqual(2, self.run_as("id-bob", "card", "give", "Repo").returncode)
+        self.assertEqual(0, self.run_as("id-ann", "card", "give", folder).returncode)
+        self.assertNotEqual(0, self.commit_as("id-ann", folder).returncode)
+        self.assertEqual(0, self.commit_as(None, folder).returncode)  # a person
+        hook = Path(folder, ".git/hooks/pre-commit")
+        hook.write_text(hook.read_text().replace(str(HERE), "/gone"))
+        self.assertEqual(0, self.commit_as(None, folder).returncode)  # also without the board
+        self.assertNotEqual(0, self.commit_as("id-ann", folder).returncode)
+        copy = os.path.join(self.folder.name, "copy", "Repo")
+        shutil.copytree(folder, copy)
+        self.assertEqual(0, self.commit_as("id-bob", copy).returncode)
+
+    def test_the_older_names_of_a_repository_lock_are_its_card(self):
+        self.name("ann", "bob", "cy")
+        folder = self.repository("Repo")
+        self.run_as("id-ann", "card", "add", folder)
+        self.assertEqual(0, self.run_as("id-ann", "lock", "repo-master").returncode)
+        self.assertEqual(0, self.commit_as("id-ann", folder).returncode)
+        self.assertEqual(4, self.run_as("id-bob", "card", "take", "Repo").returncode)
+        self.assertEqual(4, self.run_as("id-bob", "lock", "repo-index").returncode)
+        self.assertEqual(0, self.run_as("id-bob", "lock", "other-index").returncode)
+        self.assertEqual(0, self.run_as("id-ann", "lock", "repo-index").returncode)  # as snap land does
+        self.assertEqual(0, self.run_as("id-ann", "unlock", "repo-index").returncode)
+        self.assertEqual(4, self.run_as("id-bob", "card", "take", "Repo").returncode)
+        chat = schat.Chat(self.path)
+        chat.lock("id-bob", "bob", "repo-main", 5, wait=True)
+        self.assertEqual(0, self.run_as("id-ann", "card", "give", "Repo").returncode)
+        self.assertEqual("bob", chat.lock("id-cy", "cy", "repo-card", 5)[0])  # first come, first served, under any name
+        self.assertIsNone(chat.lock("id-bob", "bob", "repo-card", 5))
+        chat.close()
+
+    def test_a_card_replaces_no_hook_of_somebody_else(self):
+        self.name("ann")
+        folder = self.repository("Repo")
+        hook = Path(folder, ".git/hooks/pre-push")
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\n")
+        self.assertIn("another", self.run_as("id-ann", "card", "add", folder).stderr)
+        self.assertEqual("#!/bin/sh\n", hook.read_text())
+        self.assertFalse(Path(folder, ".git/hooks/pre-commit").exists())
+        self.assertEqual("", self.run_as("id-ann", "card").stdout)
 
     def test_a_task_waits_for_the_tasks_before_it(self):
         self.name("ann")
@@ -952,7 +1018,6 @@ class SchatTests(unittest.TestCase):
         self.run_as("id-cy", "task", "add", "--push", "five")
         self.run_as("id-cy", "task", "add", "--after", "1", "six")
         self.assertIn("by the host", self.run_as("id-cy", "task", "assign", "bob", "1").stderr)
-        self.assertIn("only the host", self.run_as("id-ann", "task", "assign", "bob", "5").stderr)
         self.assertIn("No session", self.run_as("id-ann", "task", "assign", "dan", "1").stderr)
         # All or nothing
         self.assertEqual(2, self.run_as("id-ann", "task", "assign", "bob", "2", "99").returncode)
@@ -1465,7 +1530,7 @@ class SchatTests(unittest.TestCase):
             self.assertEqual([1], board()["review"])
             self.run_as("id-bob", "unlock", "opendevelop-master")
             self.assertIn("Next for you: task 2: two", self.run_as("id-bob", "task", "move", "1", "push").stdout)
-            self.assertIn("@ann Task 1 waits for the push: one", self.run_as("id-ann", "read").stdout)
+            self.assertIn("Task 1 waits for the push: one", self.run_as("id-ann", "read").stdout)
             self.assertEqual({"backlog": [4, 3], "work": [2], "push": [1]}, board())
             self.run_as("id-bob", "task", "move", "2", "later")
             self.assertEqual({"backlog": [4, 2], "work": [3], "push": [1]}, board())
