@@ -271,6 +271,8 @@ schat editing -m 10 "a new parameter of ILanguageService"   # other sessions' bu
 schat editing --done
 ```
 
+Two sessions that both change code there and both wait to build do not keep each other out: their changes are complete then.
+
 Whom the host put first (`schat next`) goes first, then who works on a favoured task, then who has waited for 10 minutes, then the session with the device, since others wait for it, tasks of a high priority, and first come
 first served. Start an emulator with `-no-window` and an iOS simulator with `simctl boot`, without the Simulator app: a window
 takes the focus from whoever types. Shut an emulator down and unlock it when you do not use it: all journeys wait for it.

@@ -1198,6 +1198,24 @@ class SchatTests(unittest.TestCase):
         self.assertIn("may start again", self.run_as("id-ann", "editing", "--done").stdout)
         self.assertNotIn("editing", self.run_as("id-ann", "locks").stdout)
 
+    def test_two_that_change_code_do_not_wait_for_each_other(self):
+        self.name("ann", "bob", "eve")
+        chat = schat.Chat(self.path)
+        try:
+            chat.set_editing("id-ann", "ann", "/one", 10, "a file")
+            chat.set_editing("id-bob", "bob", "/one", 10, "another file")
+            self.assertIsNone(chat.take_slot("id-ann:1", "ann", "build", folder="/one"))
+            self.assertEqual("bob changes code in this folder", chat.why_not("id-ann:1", "build"))
+            chat.take_slot("id-bob:2", "bob", "build", folder="/one")  # bob's change is complete too: whoever is first builds
+            self.assertEqual(1, chat.take_slot("id-ann:1", "ann", "build", folder="/one"))
+            self.assertIsNone(chat.take_slot("id-bob:2", "bob", "build", folder="/one"))
+            chat.free_slot("id-ann:1")
+            self.assertEqual("ann changes code in this folder", chat.why_not("id-bob:2", "build"))  # it goes on with its change
+            chat.take_slot("id-ann:3", "ann", "build", folder="/two")
+            self.assertEqual("ann changes code in this folder", chat.why_not("id-bob:2", "build"))  # a build elsewhere says nothing
+        finally:
+            chat.close()
+
     def test_a_build_that_waits_for_a_mark_keeps_no_journey_out(self):
         self.name("ann", "bob", "eve")
         chat = schat.Chat(self.path)

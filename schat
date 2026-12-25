@@ -495,6 +495,9 @@ class Chat:
         folders = dict(self.db.execute("SELECT person,folder FROM folders"))  # of programs that an older version started
         folders.update(self.db.execute("SELECT person,folder FROM programs"))
         holders = self.db.execute("SELECT name,person,holder FROM locks WHERE until>?", (now,)).fetchall()
+        # Two that change code in a folder and both wait to build there have completed their changes; their marks must not keep each other out
+        marked = {(folders.get(other), other) for lock, other, _ in holders if lock.startswith(EDITING)}
+        ready = marked & {(folders.get(p), session_of(p)) for p, in self.db.execute("SELECT person FROM waiting WHERE name='build' AND seen>?", (now - QUEUE,))}
 
         def spoiled(person, kind):
             """A build writes the files that other builds and journeys of its folder use, and fails on code that somebody has half changed."""
@@ -505,7 +508,7 @@ class Chat:
                     return "%s builds in this folder" % holder
                 if kind == "build" and kind_of(lock) == "journey":
                     return "%s tests what is in this folder" % holder
-                if kind == "build" and lock.startswith(EDITING) and other != session_of(person):
+                if kind == "build" and lock.startswith(EDITING) and other != session_of(person) and not {(folders[person], other), (folders[person], session_of(person))} <= ready:
                     return "%s changes code in this folder" % holder
         reason = full(session, kind, self.about(person), (what, person) in jumps) or disturbed(kind) or spoiled(person, kind)
         if reason:
