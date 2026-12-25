@@ -1232,31 +1232,56 @@ class SchatTests(unittest.TestCase):
         Path(self.path).with_name("builds.json").write_text(json.dumps({folder: {"build": ["sh", "build.sh", "{project}"], "environment": {"RULE": "yes"}}}))
         return folder
 
-    def test_everybody_says_what_it_does_and_nobody_is_kept_out(self):
+    def program(self, who, *words, folder=None):
+        return subprocess.Popen([str(HERE / "schat"), *words, "--", "sh", "-c", "echo up; read x"], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-" + who), cwd=folder,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_everybody_says_what_it_does_and_only_conflicts_wait(self):
         self.env.pop("SCHAT_LIMITS", None)
         self.name("ann", "bob", "cy", "dan", "eve")
-        self.assertEqual(0, self.run_as("id-ann", "doing", "-m", "5", "commits", "in", "OpenDevelop").returncode)
-        running = [subprocess.Popen([str(HERE / "schat"), "run", kind, "--", "sh", "-c", "echo up; read x"], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-" + who),
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                   for who, kind in (("bob", "build"), ("cy", "build"), ("dan", "journey"), ("dan", "build"), ("eve", "build"))]
-        self.assertEqual(["up\n"] * 5, [p.stdout.readline() for p in running])  # five at once, in one folder
-        said = self.run_as(None, "doing").stdout
-        self.assertIn("ann  commits in OpenDevelop  (since", said)
-        for what in ("build-1", "build-2", "build-3", "build-4", "journey-1"):
+        one, two = self.checkout(), self.folder.name
+        bob, cy, dan = self.program("bob", "run", "build", folder=one), self.program("cy", "run", "build", folder=two), self.program("dan", "run", "--apart", "--uses", "Mouse", "journey")
+        self.assertEqual(["up\n"] * 3, [p.stdout.readline() for p in (bob, cy, dan)])  # nothing in common: at once
+        said = self.run_as("id-ann", "doing", cwd=one).stdout
+        self.assertIn("build: wait, bob builds in this folder; journey: wait, bob builds in this folder; commit: can start", said)
+        for what in ("build-1", "build-2", "journey-1"):
             self.assertIn(what + " runs", said)
-        beside = self.run_as("id-ann", "run", "build", "--", "true")
-        self.assertEqual(0, beside.returncode)
-        self.assertIn("beside bob: build-", beside.stderr)
-        waits = subprocess.Popen([str(HERE / "schat"), "run", "--after", "bob", "--after", "ann", "build", "--", "echo", "ran"], env=dict(self.env, CLAUDE_CODE_HOST_SESSION_ID="id-eve"),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.assertIn("waits for bob and ann", waits.stderr.readline())
-        running[0].communicate("\n", 20)
-        self.assertEqual(2, self.run_as("id-eve", "run", "--after", "nobody", "build", "--", "true").returncode)
-        self.assertIsNone(waits.poll())  # ann still commits
-        self.assertEqual(0, self.run_as("id-ann", "doing", "--done").returncode)
-        self.assertEqual("ran\n", waits.communicate(timeout=20)[0])
-        for program in running[1:]:
+        eve = self.program("eve", "run", "journey", folder=one)
+        self.assertIn("waits, bob builds in this folder", eve.stderr.readline())
+        self.assertEqual(0, self.run_as("id-ann", "run", "--now", "build", "--", "true", cwd=one).returncode)
+        mouse = self.program("ann", "run", "--apart", "--uses", "mouse", "journey")
+        self.assertIn("waits, dan uses mouse", mouse.stderr.readline())
+        bob.communicate("\n", 20)
+        self.assertEqual("up\n", eve.stdout.readline())
+        dan.communicate("\n", 20)
+        self.assertEqual("up\n", mouse.stdout.readline())
+        for program in (cy, eve, mouse):
             program.communicate("\n", 20)
+        inner = self.run_as("id-bob", "run", "journey", "--", str(HERE / "schat"), "run", "build", "--", "echo", "inner", cwd=one)
+        self.assertEqual("inner\n", inner.stdout)  # a part of a program does not wait for it
+
+    def test_what_one_session_uses_the_next_waits_for(self):
+        self.env.pop("SCHAT_LIMITS", None)
+        self.name("ann", "bob")
+        one = self.checkout()
+        self.assertEqual(0, self.run_as("id-ann", "doing", "-m", "5", "--uses", "commit", "commits 473", cwd=one).returncode)
+        refused = self.run_as("id-bob", "doing", "--uses", "commit", "commits 474", cwd=one)
+        self.assertEqual(4, refused.returncode)
+        self.assertIn("ann uses commit in", refused.stderr)
+        self.assertIn("build: can start; journey: can start; commit: wait, ann commits here", self.run_as("id-bob", "doing", cwd=one).stdout)
+        self.assertEqual(0, self.run_as("id-bob", "doing", "--uses", "commit", "commits elsewhere", cwd=self.folder.name).returncode)
+        self.assertEqual(0, self.run_as("id-ann", "doing", "-m", "5", "--uses", "code", "half a change", cwd=one).returncode)
+        waits = self.program("bob", "run", "build", folder=one)
+        self.assertIn("waits, ann changes code in this folder", waits.stderr.readline())
+        self.assertEqual(0, self.run_as("id-ann", "doing", "--done").returncode)
+        self.assertEqual("up\n", waits.stdout.readline())
+        named = self.program("ann", "run", "--after", "bob", "journey", folder=one)
+        self.assertIn("waits for bob", named.stderr.readline())
+        self.assertEqual(2, self.run_as("id-ann", "run", "--after", "nobody", "build", "--", "true").returncode)
+        waits.communicate("\n", 20)
+        self.run_as("id-bob", "doing", "--done")
+        self.assertEqual("up\n", named.stdout.readline())
+        named.communicate("\n", 20)
         for old in (["card", "take", "OpenDevelop", "why"], ["card", "check", "commit"], ["editing", "a change"]):
             self.assertEqual(0, self.run_as("id-ann", *old).returncode)
 

@@ -130,25 +130,29 @@ Once for each machine. A key gives access to the board, so the user decides abou
 
 ## Who does what
 
-Nobody shares out the machine, the repositories or the work, and nobody has to be asked. Each session says what it does, and whoever wants to start
-something reads that first and decides itself: start, or wait, and for whom.
+Nobody shares out the machine, the repositories or the work, and nobody has to be asked. Each session says what it does. The tool finds out what would
+break one another, says so, and waits for exactly those; everything else starts at once.
 
 ```bash
-schat doing                                             # read this before a build, a journey, a commit or a push
-schat doing -m 20 "Commit 473 in OpenDevelop"           # say it before you begin; at most 240 minutes, say it again when it changes
-schat run --after ipad build -- ./build.sh              # starts when what ipad runs now has ended, or what it says it does
-schat run journey -- ./test.sh                          # starts at once
+schat doing                                             # first what you could begin in this folder, or whom to wait for; then what each session does
+schat doing -m 20 "Rework the parser"                   # say it before you begin; at most 240 minutes, say it again when it changes
+schat run build -- ./build.sh                           # waits only while something is in its way, and says who
+schat run --uses mouse journey -- ./test.sh             # one at a time of those that say the same
+schat doing -m 10 --uses commit -w 600 "Commit 473"     # the index of this checkout is yours, after at most 10 minutes; exit code 4: another one has it
+schat doing -m 30 --uses code "Parser, half done"       # the code here does not compile for now: builds of the others in this checkout wait
 schat doing --done
 ```
 
-The list shows for each session what it says, its builds and journeys with the time they need, and what Claude Code reports. Builds and journeys appear
-by themselves when they are started with `schat run`, so start them that way. Wait for somebody when:
+What is in the way of a program:
 
-- a build and another build or journey use the same checkout: a build writes the files that the others use;
-- somebody changes code there that does not compile yet, and says so;
-- somebody stages, commits or pushes in the same repository: a checkout has one index;
-- somebody uses the emulator or the device that you need;
-- the machine is full. The first line of the list shows its load (more than 1.2 per processor is much) and the free memory (below 20 % is little).
+- in the same checkout: a build, for another build or a journey, since it writes the files that the others use; a journey, for a build;
+- a thing that both name with `--uses`, such as the mouse, an emulator or a device. A session that says it uses it counts too;
+- a session that changes the code of the checkout (`--uses code`), for a build;
+- a program that waits longer and would be in its way, so that nobody waits for ever.
+
+`--after NAME` also waits until what that session runs now has ended, or what it says it does. `--now` starts whatever is in the way: the answer is a
+suggestion, and the session decides. The load is shown and not judged: more than 1.2 per processor is much, and so is less than 20 % of free memory.
+Programs on another machine are shown, but start at once there. A program that is not started with `schat run` is not seen.
 
 A build gets four processors (`DOTNET_PROCESSOR_COUNT`, `MSBUILDDISABLENODEREUSE`; a value set by the caller stays) and leaves no MSBuild processes behind.
 A journey gets a port of its own in `DEVFLOW_AGENT_PORT`, so do not set one. `--about 35` says how many minutes a program needs; without it, as long as
@@ -157,7 +161,7 @@ the last times. `--apart` is for a program that uses nothing built in this folde
 ### Builds that wait together
 
 ```bash
-schat build --after ipad FormsDesigner.csproj tests/Base.Tests/Base.Tests.csproj && schat run journey -- ./test.sh
+schat build FormsDesigner.csproj tests/Base.Tests/Base.Tests.csproj && schat run journey -- ./test.sh
 ```
 
 Builds started with `schat build` that wait in one checkout are done in one go: the first that begins builds what every one of them wants, with the code

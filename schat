@@ -45,8 +45,8 @@ SMALL = 60  # seconds: what needs no longer may run beside two others, and pass 
 # keeps nobody out. With 4 and 2, 720 minutes of waiting stood against 280 of work in three hours, on a machine half idle
 CAPACITY, TESTERS = map(int, os.environ.get("SCHAT_LIMITS", "5,3").split(","))
 # The machine is not shared out any more: each session says what it does ("schat doing"), and whoever wants to start something reads that and
-# decides itself. The rules above hold only where SCHAT_LIMITS asks for them, and for a program that was in line before (QUEUED)
-RULES, QUEUED = "SCHAT_LIMITS" in os.environ, set()
+# decides itself. What would break one another is found by Chat.conflict. The rules above hold only where SCHAT_LIMITS asks for them
+RULES, NOW = "SCHAT_LIMITS" in os.environ, set()  # NOW: programs that begin whatever stands in their way (--now)
 BUSY_LOAD, LOW_MEMORY = 2.0, 20  # nothing starts beside others above this load per processor, or below this percentage of free memory
 BUSY_FOR_MORE = 1.2  # and nothing that takes more than one point above this load
 PATIENCE = 600  # seconds after which a program starts on a busy machine all the same, and comes before those of a higher priority
@@ -131,6 +131,8 @@ class Chat:
             CREATE TABLE IF NOT EXISTS paused(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS cards(folder TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS doing(person TEXT PRIMARY KEY, words TEXT NOT NULL, at REAL NOT NULL, until REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS held(person TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS uses(person TEXT NOT NULL, thing TEXT NOT NULL, folder TEXT NOT NULL, PRIMARY KEY(person,thing));
             CREATE TABLE IF NOT EXISTS scopes(person TEXT PRIMARY KEY, projects TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS builds(id INTEGER PRIMARY KEY AUTOINCREMENT, folder TEXT NOT NULL, project TEXT NOT NULL, person TEXT NOT NULL,
                 asked REAL NOT NULL, builder TEXT, code INTEGER, log TEXT);
@@ -318,6 +320,53 @@ class Chat:
         self.db.execute("DELETE FROM doing WHERE person=?", (person,))
         if words:
             self.db.execute("INSERT INTO doing VALUES(?,?,?,?)", (person, " ".join(clean(words).split())[:400], time.time(), time.time() + minutes * 60))
+
+    def set_uses(self, person, things, folder=""):
+        self.db.execute("DELETE FROM uses WHERE person=?", (person,))
+        self.db.executemany("INSERT INTO uses VALUES(?,?,?)", [(person, t, folder or "") for t in things])
+
+    def users(self, person, things):
+        """Which other session uses one of these things now: its name, the thing, since when, until when."""
+        now = time.time()
+        rows = self.db.execute("""SELECT u.person,u.thing,l.at,NULL FROM uses u JOIN locks l ON l.person=u.person WHERE l.until>?
+            UNION ALL SELECT u.person,u.thing,d.at,d.until FROM uses u JOIN doing d ON d.person=u.person WHERE d.until>?""", (now, now)).fetchall()
+        return [(self.name_of(session_of(p)), t, at, until) for p, t, at, until in rows if t in things and session_of(p) != session_of(person)]
+
+    def conflict(self, person, kind, folder=None):
+        """With whom a program would break something if it began now, in words; None when it can begin. A build writes what builds and journeys
+        of its folder use; a thing such as the mouse is used by one at a time; code that somebody has half changed does not build. Of two
+        programs that wait and are in each other's way the first one goes first, so that nobody waits for ever. folder: for a program not begun yet."""
+        now = time.time()
+        folders = dict(self.db.execute("SELECT person,folder FROM programs"))
+        things = {}
+        for p, thing in self.db.execute("SELECT person,thing FROM uses"):
+            things.setdefault(p, set()).add(thing)
+        mine = folder or folders.get(person)
+
+        def clash(other, its):
+            if mine and folders.get(other) == mine and "build" in (kind, its):
+                return "%s in this folder" % ("builds" if its == "build" else "tests")
+            both = things.get(person, set()) & things.get(other, set())
+            return "uses " + ", ".join(sorted(both)) if both else None
+        for name, other in self.db.execute("SELECT name,person FROM locks WHERE until>? ORDER BY at", (now,)).fetchall():
+            if other != person and kind_of(name) in SLOTS and (why := clash(other, kind_of(name))):
+                return "%s %s" % (self.name_of(session_of(other)), why)
+        for name, thing, _, _ in self.users(person, things.get(person, set())):
+            return "%s uses %s" % (name, thing)
+        if kind == "build" and mine:
+            for other in [r[0] for r in self.db.execute("SELECT u.person FROM uses u JOIN doing d ON d.person=u.person WHERE d.until>? AND u.thing='code' AND u.folder=?", (now, mine))]:
+                if other != session_of(person):
+                    return "%s changes code in this folder" % self.name_of(other)
+        first = self.db.execute("SELECT since FROM waiting WHERE person=? AND name=?", (person, kind)).fetchone()
+        for its, other, since in self.db.execute("SELECT name,person,since FROM waiting WHERE seen>? AND name IN ('build','journey') ORDER BY since", (now - QUEUE,)).fetchall():
+            if other != person and (not first or since < first[0]) and (why := clash(other, its)) and not self.db.execute("SELECT 1 FROM held WHERE person=?", (other,)).fetchone():
+                return "%s is before you: %s" % (self.name_of(session_of(other)), why)
+
+    def advice(self, person, folder):
+        """What this session could begin in a folder now, and else for whom to wait."""
+        commit = [n for n, t, _, _ in self.users(person, ["commit in " + folder])]
+        reasons = [("build", self.conflict(person, "build", folder)), ("journey", self.conflict(person, "journey", folder)), ("commit", commit and commit[0] + " commits here" or None)]
+        return "; ".join("%s: %s" % (what, "wait, " + why if why else "can start") for what, why in reasons)
 
     def programs_of(self):
         """The builds and journeys of each session, on every machine: those that run, and those that wait for somebody."""
@@ -521,8 +570,8 @@ class Chat:
 
     def why_not(self, person, what, nested=False):
         """Why a program of a session cannot start a build or a journey, or take a device, now; None when it can."""
-        if not RULES and person not in QUEUED:
-            return None
+        if not RULES:
+            return None if nested or person in NOW or what not in SLOTS else self.conflict(person, what)
         now, kind, session = time.time(), what if what in SLOTS else kind_of(what), session_of(person)
         taken = [r[0] for r in self.db.execute("SELECT name FROM locks WHERE until>?", (now,))]
         if kind in SLOTS and sum(kind_of(t) == kind for t in taken) >= SLOTS[kind]:
@@ -609,6 +658,9 @@ class Chat:
                 self.db.execute("INSERT INTO programs VALUES(?,?,?,?,?)", (person, command, folder, about or self.estimate(session_of(person), kind, command), now))
             self.db.execute("DELETE FROM waiting WHERE seen<=?", (now - QUEUE,))
             self.db.execute("INSERT INTO waiting VALUES(?,?,?,?,?) ON CONFLICT(name,person) DO UPDATE SET seen=excluded.seen", (kind, person, name, now, now))
+            self.db.execute("DELETE FROM held WHERE person=?", (person,))
+            if hold:
+                self.db.execute("INSERT INTO held VALUES(?)", (person,))  # it waits for somebody it named: it is before nobody
             if hold or self.why_not(person, kind, nested):
                 return None
             taken = [r[0] for r in self.db.execute("SELECT name FROM locks WHERE until>?", (now,))]
@@ -679,6 +731,8 @@ class Chat:
             self.db.execute("DELETE FROM locks WHERE person=?", (person,))
             self.db.execute("DELETE FROM waiting WHERE person=?", (person,))
             self.db.execute("DELETE FROM scopes WHERE person=?", (person,))
+            self.db.execute("DELETE FROM uses WHERE person=?", (person,))
+            self.db.execute("DELETE FROM held WHERE person=?", (person,))
 
     def record(self, person, kind, command, waited, seconds, code):
         self.db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)", (session_of(person), kind, command, waited, seconds, code, time.time()))
@@ -1211,6 +1265,12 @@ def port_of(kind, slot):
     raise ChatError("The ports %d to %d are all in use." % (first, first + 9))
 
 
+def things_of(words):
+    """What only one can use at a time, as everybody writes it. A commit is about the index of this checkout."""
+    words = {" ".join(clean(w).split()).lower()[:60] for w in words}
+    return {"commit in " + folder_of() if w == "commit" else w for w in words if w}
+
+
 def folder_of(path="."):
     """The Git checkout around a folder, or the folder itself: builds in one checkout write the same files."""
     path = Path(path).resolve()
@@ -1337,7 +1397,7 @@ def build_variables(person, folder):
 BUILD = ["dotnet", "build", "{project}", "-c", "Debug", "-nologo", "-v", "q"]
 
 
-def build(chat, person, name, folder, projects, poll=1.0, about=None, after=()):
+def build(chat, person, name, folder, projects, poll=1.0, about=None, after=(), uses=(), now_at_once=False):
     """Has projects of a checkout built with the code that is on the disk now, by this program or by one that waited beside it. Returns the exit code."""
     me, told, known = "%s:%d" % (person, os.getpid()), None, Projects(folder)
     roots = list(dict.fromkeys(known.find(p) for p in projects))
@@ -1348,6 +1408,9 @@ def build(chat, person, name, folder, projects, poll=1.0, about=None, after=()):
     before = signal.signal(signal.SIGTERM, stop)
     try:
         since = chat.ask_builds(me, folder, roots, known.closure(roots))
+        chat.set_uses(me, uses, folder)
+        if now_at_once or os.environ.get("SCHAT_SLOT") == person:  # a part of a program that runs: it would wait for that one
+            NOW.add(me)
         waits_for = start(chat, me, after)
         while True:
             rows = chat.asked_builds(me)
@@ -1437,14 +1500,7 @@ def build_together(chat, me, person, folder, projects):
 
 
 def start(chat, me, after):
-    """For a program that begins: whom it waits for. It says who else is at work, unless the session chose already."""
-    if chat.db.execute("SELECT 1 FROM waiting WHERE person=? AND seen>?", (me, time.time() - QUEUE)).fetchone() and not after:
-        QUEUED.add(me)  # in line since a version that shared out the machine
-    if not after and not RULES:
-        for row in chat.doing():
-            for p in row["programs"]:
-                if p["id"] != me and p["runs"] and row["id"] != session_of(me):
-                    print("schat: beside " + program_text(row["name"], p), file=sys.stderr, flush=True)
+    """For a program that begins: ids of the programs and sessions that it chose to wait for."""
     return chat.in_the_way(me, after)
 
 
@@ -1453,9 +1509,11 @@ def program_text(name, p):
                                            p["command"][-90:], "  in " + p["folder"].replace(str(Path.home()), "~") if p["folder"] else "")
 
 
-def show_doing(chat):
+def show_doing(chat, person=None):
     load, free = machine()
     print("%s\nMachine: load %.1f per processor, %d%% of the memory free" % (NOTICE, load, free))
+    if person:
+        print("For you in %s: %s" % (folder_of().replace(str(Path.home()), "~"), chat.advice(person, folder_of())))
     for row in chat.doing():
         if not row["programs"] and not row["says"] and time.time() - row["seen"] > 3600:
             continue
@@ -1464,7 +1522,7 @@ def show_doing(chat):
             print("    " + program_text(p["what"], p).partition(": ")[2])
 
 
-def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None, after=()):
+def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None, after=(), uses=(), now_at_once=False):
     """Waits for a slot, runs the command in it and returns its exit code."""
     me, told, hinted, since = "%s:%d" % (person, os.getpid()), None, False, time.time()
     child, nested = None, os.environ.get("SCHAT_SLOT") == person
@@ -1477,6 +1535,9 @@ def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None, af
             raise KeyboardInterrupt
     before = signal.signal(signal.SIGTERM, stop)
     try:
+        chat.set_uses(me, uses, folder)
+        if now_at_once:
+            NOW.add(me)
         waits_for = set() if nested else start(chat, me, after)
         while True:
             waits_for = chat.still_there(waits_for)
@@ -1485,7 +1546,7 @@ def run(chat, person, name, kind, command, poll=1.0, folder=None, about=None, af
                 break
             now = "schat: waits for " + " and ".join(after) if waits_for else "schat: waits, " + re.sub(r"\d+\.\d", lambda m: "%d" % float(m.group()), chat.why_not(me, kind, nested) or "next")
             if now != told:
-                if not told and waits_for:
+                if not told and (waits_for or not RULES):
                     now_with_guess = now
                 elif not told:
                     mine = [r for r in chat.forecast() if not r["runs"] and r["name"] == name and r["what"] == kind and r["command"] == words]
@@ -2077,17 +2138,23 @@ def main(arguments=None):
     add("locks", help="list what is reserved").add_argument("--on", default="", metavar="MACHINE", help="only on that machine")
     p = add("doing", help="what every session does now; with words: say what you do")
     p.add_argument("-m", "--minutes", type=float, default=30, help="for how long it probably holds, up to 240 (default: 30)")
+    p.add_argument("--uses", action="append", default=[], metavar="THING", help="what only one can use at a time, such as 'commit': the index of this checkout; exit code 4: another session has it. 'code': you change code in this folder that does not compile for now, so others' builds here wait")
+    p.add_argument("-w", "--wait", type=float, default=0, metavar="SECONDS", help="with --uses: wait so long for whoever has it")
     p.add_argument("--done", action="store_true", help="you do nothing any more that others need to know")
     p.add_argument("words", nargs="*")
     p = add("run", help="run a build or an IDE journey when the machine has room for it, with a port of its own")
     p.add_argument("--apart", action="store_true", help="a program that neither writes nor uses what is built in this folder")
     p.add_argument("--about", type=float, metavar="MINUTES", help="how long it will take; without it, as long as the last times")
     p.add_argument("--after", action="append", default=[], metavar="NAME", help="wait until what this session runs now has ended, or what it says it does; more than one: again")
+    p.add_argument("--now", action="store_true", help="begin even if it stands in another's way")
+    p.add_argument("--uses", action="append", default=[], metavar="THING", help="what only one can use at a time: mouse, emulator, ipad; it waits for whoever says the same")
     p.add_argument("kind", choices=sorted(SLOTS))
     p.add_argument("program", nargs=argparse.REMAINDER, metavar="command")
     p = add("build", help="have projects of this checkout built with the code on the disk, in one go with what the others wait for")
     p.add_argument("--about", type=float, metavar="MINUTES", help="how long it will take; without it, as long as the last times")
     p.add_argument("--after", action="append", default=[], metavar="NAME", help="wait until what this session runs now has ended, or what it says it does; more than one: again")
+    p.add_argument("--now", action="store_true", help="begin even if it stands in another's way")
+    p.add_argument("--uses", action="append", default=[], metavar="THING", help="what only one can use at a time")
     p.add_argument("projects", nargs="+", metavar="PROJECT", help="a path, or the file name")
     p = add("check", help="have uncommitted files checked on another machine: a snapshot of them and a task for a session there")
     p.add_argument("--on", default="", metavar="MACHINE", help="which machine, when there are several")
@@ -2165,7 +2232,7 @@ def main(arguments=None):
                 print("%s  %s%s" % (name, words or "last seen " + stamp(seen), "  (tasks: %s)" % ", ".join(str(t[0]) for t in tasks) if tasks else ""))
             return 0
         if options.command == "doing" and not options.words and not options.done or not RULES and options.command in ("board", "line"):
-            show_doing(chat)
+            show_doing(chat, os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"))
             return 0
         if options.command == "board":
             print("%s\nMachine: load %.1f per processor, %d%% of the memory free" % ((NOTICE,) + machine()))
@@ -2263,7 +2330,21 @@ def main(arguments=None):
         if options.command == "doing":
             if not options.done and not 0 < options.minutes <= 240:
                 raise ChatError("Up to 240 minutes; say it again when it takes longer.")
-            chat.say(person, "" if options.done else " ".join(options.words), options.minutes)
+            uses, end = things_of(options.uses), deadline(options.wait)
+            while not options.done:
+                with chat.transaction():
+                    others = chat.users(person, uses - {"code"})
+                    if not others:
+                        chat.say(person, " ".join(options.words), options.minutes)
+                        chat.set_uses(person, uses, folder_of() if "code" in uses else "")
+                        return 0
+                if time.time() >= end:
+                    print("schat: " + "; ".join("%s uses %s since %s%s" % (n, t, stamp(at), ", until " + stamp(until) if until else "") for n, t, at, until in others), file=sys.stderr)
+                    return 4
+                time.sleep(1)
+                renew(end)
+            chat.say(person, "", 0)
+            chat.set_uses(person, ())
             return 0
         if options.command == "editing":
             if not options.done and not (options.note and 0 < options.minutes <= 20):
@@ -2275,12 +2356,12 @@ def main(arguments=None):
                 print("%s builds here now: save nothing that does not compile before it has ended." % ", ".join(others))
             return 0
         if options.command == "build":
-            return build(chat, person, name, folder_of(), options.projects, about=options.about and options.about * 60, after=options.after)
+            return build(chat, person, name, folder_of(), options.projects, about=options.about and options.about * 60, after=options.after, uses=things_of(options.uses), now_at_once=options.now)
         if options.command == "run":
             command = options.program[1:] if options.program[:1] == ["--"] else options.program
             if not command:
                 raise ChatError("What shall run? schat run %s -- <command>" % options.kind)
-            return run(chat, person, name, options.kind, command, folder=None if options.apart else folder_of(), about=options.about and options.about * 60, after=options.after)
+            return run(chat, person, name, options.kind, command, folder=None if options.apart else folder_of(), about=options.about and options.about * 60, after=options.after, uses=things_of(options.uses), now_at_once=options.now)
         if options.command == "check":
             others = [on for on in chat.machines() if listed_repositories().get(on)]
             if options.task is not None:
